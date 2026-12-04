@@ -29,7 +29,10 @@ execution or calibration receipts are separate, and may remain available after
 the corresponding live snapshot disappears.
 
 Send a strict JSON body with `dataset_id`, `mode`, optional `width` and
-`height` (each 1–4096, default 256), and `workers` for manual mode. Workers must
+`height` (each 1–4096, default 256), and `workers` for manual mode. Manual mode
+also accepts an optional `operation` of `resize-grayscale-v1` (default) or
+`resize-rgb-v1`; adaptive mode accepts only `resize-grayscale-v1`, and reuse
+rejects `operation` because it uses the calibration's recorded transform. Workers must
 be 1, 2, 4, or 8. For adaptive mode, omit `workers`. The server derives the
 output namespace and writes grayscale PNGs. [Default adaptive policy](adaptive-execution.md)
 

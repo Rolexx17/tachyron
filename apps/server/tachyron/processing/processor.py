@@ -195,6 +195,38 @@ def output_filename(relative_path: str) -> str:
     return hashlib.sha256(relative_path.encode("utf-8")).hexdigest() + ".png"
 
 
+def _encode_png(image: Image.Image, config: TransformConfig) -> bytes:
+    """Encode one final image as metadata-free PNG with the fixed encoder settings.
+
+    Args:
+        image: Final pixels in the pipeline's output mode.
+        config: Validated output format.
+
+    Returns:
+        Complete encoded PNG bytes.
+    """
+    image.info.clear()
+    buffer = io.BytesIO()
+    image.save(buffer, format=config.output_format, optimize=False, compress_level=6)
+    return buffer.getvalue()
+
+
+def _encode_output(resized: Image.Image, config: TransformConfig) -> bytes:
+    """Apply the pipeline's fixed color stage after the shared resize, then encode.
+
+    Args:
+        resized: Normalized RGB pixels at the exact output dimensions.
+        config: Transform whose pipeline selects the color stage.
+
+    Returns:
+        Complete encoded PNG bytes in the pipeline's output mode.
+    """
+    if config.pipeline == "resize-rgb-v1":
+        return _encode_png(resized, config)
+    with resized.convert("L") as gray:
+        return _encode_png(gray, config)
+
+
 def process_image(
     root: Path,
     entry: ManifestEntry,
@@ -234,15 +266,10 @@ def process_image(
             rgb.resize(  # pyright: ignore[reportUnknownMemberType]
                 (config.width, config.height), Image.Resampling.LANCZOS
             ) as resized,
-            resized.convert("L") as gray,
         ):
-            gray.info.clear()
-            buffer = io.BytesIO()
-            gray.save(
-                buffer, format=config.output_format, optimize=False, compress_level=6
-            )
+            encoded = _encode_output(resized, config)
         name = output_filename(entry.relative_path)
-        publish_bytes(directory, name, buffer.getvalue())
+        publish_bytes(directory, name, encoded)
         return ImageOutcome(entry.relative_path, name, input_size=original_size)
     except ProcessingError as error:
         return ImageOutcome(entry.relative_path, error_code=error.code)

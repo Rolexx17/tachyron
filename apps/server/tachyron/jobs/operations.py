@@ -21,9 +21,10 @@ from tachyron.processing import (
     ProcessingError,
     TransformConfig,
     build_manifest,
+    transform_config,
 )
 from tachyron.processing.dataset import dataset_root
-from tachyron.processing.models import DEFAULT_TRANSFORM
+from tachyron.processing.models import DEFAULT_TRANSFORM, PipelineId
 from tachyron.workers import WorkerExecutionError
 
 RETAINED_OPERATIONS = 8
@@ -41,6 +42,7 @@ class OperationRequest(BaseModel):
         default=None,
         pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
     )
+    operation: PipelineId = "resize-grayscale-v1"
     width: int = Field(default=DEFAULT_TRANSFORM.width, ge=1, le=4096)
     height: int = Field(default=DEFAULT_TRANSFORM.height, ge=1, le=4096)
 
@@ -50,17 +52,23 @@ class OperationRequest(BaseModel):
 
         Raises:
             ValueError: Manual mode requires 1, 2, 4 or 8 workers. Only manual mode
-                accepts an explicit worker count. Reuse requires a calibration ID and
-                uses its recorded transform. Only reuse mode accepts a calibration ID.
+                accepts an explicit worker count. Only manual mode accepts
+                operations other than resize-grayscale-v1. Reuse requires a
+                calibration ID and uses its recorded transform. Only reuse mode
+                accepts a calibration ID.
         """
         if self.mode == "manual" and self.workers not in WORKERS:
             raise ValueError("Manual mode requires 1, 2, 4 or 8 workers")
         if self.mode != "manual" and self.workers is not None:
             raise ValueError("Only manual mode accepts an explicit worker count")
+        if self.mode != "manual" and self.operation != TransformConfig.pipeline:
+            raise ValueError(
+                "Only manual mode accepts operations other than resize-grayscale-v1"
+            )
         if self.mode == "reuse":
             if (
                 self.calibration_id is None
-                or {"width", "height"} & self.model_fields_set
+                or {"operation", "width", "height"} & self.model_fields_set
             ):
                 raise ValueError(
                     "Reuse requires a calibration ID and uses its recorded transform"
@@ -70,12 +78,12 @@ class OperationRequest(BaseModel):
         return self
 
     def transform(self) -> TransformConfig:
-        """Use the existing image transform with validated dimensions.
+        """Use the selected image transform with validated dimensions.
 
         Returns:
-            Validated output dimensions and format.
+            Validated pipeline, output dimensions and format.
         """
-        return TransformConfig(self.width, self.height)
+        return transform_config(self.operation, self.width, self.height)
 
 
 @dataclass(frozen=True, slots=True)

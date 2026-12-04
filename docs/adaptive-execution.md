@@ -26,6 +26,9 @@ policy, even when a supported measured configuration is selected. Options are `-
 `--seed` (unsigned 32-bit) and
 `--fallback-workers` (1/2/4/8). A requested fallback must satisfy current feasibility
 checks; an infeasible fallback produces failure without full processing.
+Adaptive calibration and reuse support only `resize-grayscale-v1`: their
+receipts do not record a pipeline, so other pipelines are rejected before any
+output is created.
 
 ```python
 from pathlib import Path

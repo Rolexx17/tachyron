@@ -9,7 +9,8 @@ from datetime import datetime
 from typing import ClassVar, Literal
 from uuid import UUID, uuid5
 
-from tachyron.processing import ResourceLimits, TransformConfig
+from tachyron.processing import ResourceLimits, TransformConfig, transform_config
+from tachyron.processing.models import PIPELINES
 
 WORKERS = (1, 2, 4, 8)
 MAX_CUSTOM_WORKERS = 16
@@ -346,13 +347,14 @@ class Context:
             or not integer(self.input_bytes)
         ):
             raise BenchmarkError("Invalid workload identity or accounting")
+        self._restore_pipeline_transform()
         if (
             self.input_count > self.limits.max_files
             or self.input_bytes > self.limits.max_total_bytes
         ):
             raise BenchmarkError("Workload exceeds its resource policy")
         if (
-            self.pipeline != "resize-grayscale-v1"
+            self.pipeline != self.transform.pipeline
             or self.cpu_policy != CPU_POLICY
             or self.cache_policy != "uncontrolled-os-cache-one-warmup"
             or (self.execution_mode, self.timing_policy)
@@ -364,6 +366,27 @@ class Context:
             raise BenchmarkError("Unsupported comparison policy or execution mode")
         BenchmarkConfig(tiny=self.tiny, sampling_interval=self.sampling_interval)
         self.limits.check_output(self.transform, self.input_count)
+
+    def _restore_pipeline_transform(self) -> None:
+        """Rebuild the concrete transform named by the recorded pipeline.
+
+        Serialized contexts store the pipeline beside plain dimensions, so structural
+        decoders such as Pydantic can only rebuild the base transform. The recorded
+        pipeline is authoritative for that case alone; a non-base transform must
+        still match it exactly.
+        """
+        if (
+            type(self.transform) is TransformConfig
+            and self.pipeline != self.transform.pipeline
+            and self.pipeline in PIPELINES
+        ):
+            object.__setattr__(
+                self,
+                "transform",
+                transform_config(
+                    self.pipeline, self.transform.width, self.transform.height
+                ),
+            )
 
     @property
     def digest(self) -> str:

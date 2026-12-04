@@ -37,8 +37,9 @@ from tachyron.benchmarking.models import (
     Telemetry,
 )
 from tachyron.benchmarking.stats import WorkerSummary, summarize, throughput, validate
-from tachyron.processing import ResourceLimits, TransformConfig
+from tachyron.processing import ResourceLimits, TransformConfig, transform_config
 from tachyron.processing.dataset import read_input
+from tachyron.processing.models import PIPELINES
 from tachyron.processing.processor import publish_bytes
 
 
@@ -276,19 +277,22 @@ def _context(value: object) -> Context:
     transform = _exact(
         data["transform"], {field.name for field in fields(TransformConfig)}
     )
-    if transform["output_format"] != "PNG":
+    pipeline = _string(data["pipeline"])
+    if transform["output_format"] != "PNG" or pipeline not in PIPELINES:
         raise BenchmarkError("Unsupported image transform")
     limits = _exact(data["limits"], {field.name for field in fields(ResourceLimits)})
     return Context(
         _string(data["manifest_sha256"]),
         _integer(data["input_count"]),
         _integer(data["input_bytes"]),
-        TransformConfig(_integer(transform["width"]), _integer(transform["height"])),
+        transform_config(
+            pipeline, _integer(transform["width"]), _integer(transform["height"])
+        ),
         ResourceLimits(**{key: _integer(value) for key, value in limits.items()}),
         parse_environment(data["environment"]),
         _boolean(data["tiny"]),
         _number(data["sampling_interval"]),
-        pipeline=_string(data["pipeline"]),
+        pipeline=pipeline,
         execution_mode=_string(data["execution_mode"]),
         timing_policy=_string(data["timing_policy"]),
         cpu_policy=_string(data["cpu_policy"]),

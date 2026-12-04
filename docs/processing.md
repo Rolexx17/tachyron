@@ -23,6 +23,14 @@ are byte-identical with the same locked environment. `datasets/` and `results/`
 are Git-ignored. The CLI also supports `python -m tachyron.cli` with the same arguments.
 Use `tachyron-process --help` for the deliberately small argument surface.
 
+Add `--operation resize-rgb-v1` to keep color instead; the same invocation then
+writes two 4×3, mode `RGB` PNG files and records `"pipeline": "resize-rgb-v1"`
+in `run.json`. Omitting `--operation` selects `resize-grayscale-v1`:
+
+```powershell
+uv run --locked --project apps/server --no-dev tachyron-process datasets/example --output results/example-rgb --width 4 --height 3 --operation resize-rgb-v1
+```
+
 The CLI emits one JSON report to stdout. Each failed input has its own stable error
 code; absolute dataset paths, decoder messages, and tracebacks are excluded from
 expected failure reports. Filenames are JSON-escaped. Exit codes:
@@ -40,7 +48,8 @@ the mere presence of a run directory as success. There is no resume/overwrite mo
 
 ## Image contract
 
-Every entry uses the same `resize-grayscale-v1` pipeline:
+Every entry in a run uses the same versioned pipeline. `resize-grayscale-v1` is
+the default and compatibility baseline:
 
 1. Read the bounded file snapshot and verify its size and SHA256 against the manifest.
 2. Accept PNG or JPEG **by content**, regardless of extension. Verify the container
@@ -56,6 +65,22 @@ Every entry uses the same `resize-grayscale-v1` pipeline:
 6. Convert to 8-bit grayscale using Pillow's ITU-R 601-2 luma conversion
    (`0.299 R + 0.587 G + 0.114 B`, with Pillow's integer rounding).
 7. Encode mode `L` PNG with `optimize=False`, compression level 6, and no metadata.
+
+`resize-rgb-v1` runs steps 1–5 unchanged, skips the luma conversion in step 6,
+and encodes the resized pixels as an 8-bit mode `RGB` PNG with the same encoder
+settings. It preserves the normalized color, not the original alpha channel, ICC
+profile or EXIF data: transparent pixels are already composited onto white.
+
+| Pipeline              | Stage after the shared resize | Output PNG mode |
+| --------------------- | ----------------------------- | --------------- |
+| `resize-grayscale-v1` | ITU-R 601-2 luma conversion   | `L`             |
+| `resize-rgb-v1`       | None                          | `RGB`           |
+
+The pipeline is part of each run's identity. `run.json`, benchmark contexts and
+operational receipts record it in their `pipeline` field, beside an unchanged
+`width`/`height`/`output_format` configuration, so historical grayscale records
+and context digests keep their exact form. Python callers select RGB with
+`RgbTransformConfig(width, height)`; `TransformConfig` remains grayscale.
 
 EXIF, ICC profiles, gamma, DPI, text, and other input metadata are discarded.
 ICC color management and linear-light resampling are not performed: the pipeline
@@ -128,12 +153,13 @@ Default `ResourceLimits` are safety caps, not performance budgets:
 | Image pixels before decoding                  | 16,777,216   |
 | Individual input dimension                    | 16,384       |
 | Output width and height                       | Each 1–4,096 |
-| Aggregate requested grayscale output pixels   | 268,435,456  |
+| Aggregate requested output pixels             | 268,435,456  |
 | All discovered entries, including directories | 10,000       |
 | Directory depth below dataset root            | 32           |
 
-The output pixel cap bounds the requested raw grayscale workload to 256 MiB,
-before PNG overhead. Limits are checked before relevant reads/decodes/output
+The output pixel cap counts pixels for every pipeline. It bounds the requested raw
+workload to 256 MiB for grayscale and 768 MiB for three-channel RGB, before PNG
+overhead. Operational disk-headroom admission scales with the output channels. Limits are checked before relevant reads/decodes/output
 creation; the sequential runner processes one image at a time. Full compressed snapshots and
 several bounded image buffers are held in memory, so this is not a streaming
 decoder or an exact RSS quota. Python callers may explicitly supply another

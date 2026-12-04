@@ -209,6 +209,7 @@ def _prepare_experiment(
         capture_environment(),
         config.tiny,
         config.sampling_interval,
+        pipeline=transform.pipeline,
         execution_mode=COMPARISON_MODE if verify else "process_pool",
         timing_policy=COMPARISON_TIMING_POLICY if verify else TIMING_POLICY,
     )

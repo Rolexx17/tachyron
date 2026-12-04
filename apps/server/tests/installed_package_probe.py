@@ -135,6 +135,26 @@ def check_base(root: Path) -> None:
             assert processed.mode == "L"
     reports[1].pop("execution")
     assert reports[0] == reports[1]
+    colored = root / "rgb"
+    report = command(
+        "tachyron-process",
+        str(dataset),
+        "--output",
+        str(colored),
+        "--width",
+        "2",
+        "--height",
+        "2",
+        "--operation",
+        "resize-rgb-v1",
+        "--workers",
+        "2",
+        cwd=root,
+    )
+    assert report["pipeline"] == "resize-rgb-v1"
+    with Image.open(next(colored.glob("*.png"))) as processed:
+        assert (processed.mode, processed.size) == ("RGB", (2, 2))
+        assert processed.tobytes() == bytes((255, 0, 0)) * 4
     output = root / "operational"
     executed = command(
         "tachyron-execute",

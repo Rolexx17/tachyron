@@ -58,7 +58,8 @@ def _admit(manifest: DatasetManifest, output: Path, config: TransformConfig) -> 
     validate_names(manifest)
     manifest.limits.check_output(config, len(manifest.entries))
     # Conservative admission headroom, not a disk reservation or encoded-byte quota.
-    required = 2 * config.width * config.height * len(manifest.entries) + 64 * 1024**2
+    raw_bytes = config.output_channels * config.width * config.height
+    required = 2 * raw_bytes * len(manifest.entries) + 64 * 1024**2
     if shutil.disk_usage(output.parent.resolve(strict=True)).free < required:
         raise ProcessingError(
             "resource_limit", "Insufficient observed output disk headroom"
@@ -233,7 +234,7 @@ def _run_manifest(
         "execution_id": execution_id,
         "created_at": datetime.now(UTC).isoformat(),
         "workers": workers,
-        "pipeline": "resize-grayscale-v1",
+        "pipeline": config.pipeline,
         "config": asdict(config),
         "limits": asdict(manifest.limits),
         "manifest": {

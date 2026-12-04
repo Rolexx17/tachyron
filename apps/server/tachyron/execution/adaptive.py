@@ -561,6 +561,22 @@ def _calibrate(
     )
 
 
+def _require_calibration_pipeline(config: TransformConfig) -> None:
+    """Reject pipelines whose identity adaptive receipts cannot yet record.
+
+    Adaptive admissions and reuse links store only dimensions and format, so any
+    other pipeline would be read back as grayscale.
+
+    Args:
+        config: Requested image transformation.
+
+    Raises:
+        ValueError: Adaptive execution supports only resize-grayscale-v1.
+    """
+    if config.pipeline != TransformConfig.pipeline:
+        raise ValueError("Adaptive execution supports only resize-grayscale-v1")
+
+
 def run_adaptive(
     root: Path,
     output: Path,
@@ -589,8 +605,10 @@ def run_adaptive(
         ProcessingError: Unsafe input/output or failed workflow setup/publication.
         BenchmarkError: Another cooperating workload owns the lock.
         KeyboardInterrupt: Interruption before the workflow admission was published.
+        ValueError: The transform is not resize-grayscale-v1.
     """
     start = perf_counter()
+    _require_calibration_pipeline(config)
     validate_limits(limits)
     with experiment_lock():
         manifest = build_manifest(root, limits)
@@ -756,7 +774,11 @@ def _run_adaptive_manifest(
 
     Returns:
         Calibration evidence, optional full-run result, and observed duration.
+
+    Raises:
+        ValueError: The transform is not resize-grayscale-v1.
     """
+    _require_calibration_pipeline(config)
     policy = policy or _default_policy(manifest)
     limits = manifest.limits
     _admit(manifest, output, config)

@@ -3,7 +3,7 @@
 
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal
+from typing import ClassVar, Literal, get_args
 
 from PIL import __version__ as pillow_version
 
@@ -32,9 +32,27 @@ class ProcessingError(ValueError):
         self.code: ErrorCode = code
 
 
+PipelineId = Literal["resize-grayscale-v1", "resize-rgb-v1"]
+#: Supported versioned pipeline identifiers; grayscale remains the default.
+PIPELINES: tuple[PipelineId, ...] = get_args(PipelineId)
+
+
 @dataclass(frozen=True, slots=True)
 class TransformConfig:
-    """Exact-size Lanczos resize followed by 8-bit grayscale PNG encoding."""
+    """Exact-size Lanczos resize followed by 8-bit grayscale PNG encoding.
+
+    The pipeline identity and output mode are class attributes rather than fields,
+    so serialized dimensions and historical context digests keep their exact shape.
+    Documents record the identity beside the configuration in a ``pipeline`` field.
+    Equality compares the concrete class, so different pipelines never compare equal.
+    """
+
+    #: Versioned identity of the fixed per-image stages.
+    pipeline: ClassVar[PipelineId] = "resize-grayscale-v1"
+    #: Decoded mode of every published PNG.
+    output_mode: ClassVar[Literal["L", "RGB"]] = "L"
+    #: Bytes per raw output pixel, used for conservative disk headroom.
+    output_channels: ClassVar[int] = 1
 
     #: Output width in pixels, from 1 through 4096.
     width: int = 256
@@ -60,7 +78,37 @@ class TransformConfig:
             raise ValueError("Only lossless PNG output is supported")
 
 
+@dataclass(frozen=True, slots=True)
+class RgbTransformConfig(TransformConfig):
+    """Exact-size Lanczos resize retaining normalized 8-bit RGB PNG output."""
+
+    pipeline: ClassVar[PipelineId] = "resize-rgb-v1"
+    output_mode: ClassVar[Literal["L", "RGB"]] = "RGB"
+    output_channels: ClassVar[int] = 3
+
+
 DEFAULT_TRANSFORM = TransformConfig()
+
+
+def transform_config(pipeline: str, width: int, height: int) -> TransformConfig:
+    """Return the fixed transform identified by a versioned pipeline identifier.
+
+    Args:
+        pipeline: Untrusted pipeline identifier from a request or document.
+        width: Output width in pixels.
+        height: Output height in pixels.
+
+    Returns:
+        The validated transform for exactly that pipeline.
+
+    Raises:
+        ValueError: Unsupported image pipeline or invalid dimensions.
+    """
+    if pipeline == RgbTransformConfig.pipeline:
+        return RgbTransformConfig(width, height)
+    if pipeline == TransformConfig.pipeline:
+        return TransformConfig(width, height)
+    raise ValueError("Unsupported image pipeline")
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +138,10 @@ class ResourceLimits:
                 raise ValueError("Resource limits must be positive")
 
     def check_output(self, config: TransformConfig, count: int = 1) -> None:
-        """Bound requested grayscale output pixels before allocating or writing.
+        """Bound requested output pixels before allocating or writing.
+
+        The cap counts pixels for every pipeline; it is not a channel-weighted byte
+        budget.
 
         Args:
             config: Fixed image transformation and dimensions.
@@ -182,7 +233,7 @@ class BatchResult:
         """Return a portable report without absolute input/output paths or timing."""
         report: dict[str, object] = {
             "schema_version": 1,
-            "pipeline": "resize-grayscale-v1",
+            "pipeline": self.config.pipeline,
             "pillow_version": pillow_version,
             "manifest": {
                 "sha256": self.manifest.sha256,

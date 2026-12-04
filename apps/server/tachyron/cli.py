@@ -9,11 +9,11 @@ from pathlib import Path
 
 from tachyron.processing import (
     ProcessingError,
-    TransformConfig,
     build_manifest,
     run_sequential,
+    transform_config,
 )
-from tachyron.processing.models import DEFAULT_TRANSFORM
+from tachyron.processing.models import DEFAULT_TRANSFORM, PIPELINES
 from tachyron.workers import WorkerExecutionError, run_parallel
 
 
@@ -28,7 +28,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         130 and preserve completed outputs; argument syntax errors exit with 2.
     """
     parser = argparse.ArgumentParser(
-        description="Resize and grayscale PNG/JPEG images; default execution is sequential."
+        description=(
+            "Resize PNG/JPEG images to grayscale (default) or RGB PNGs; "
+            "default execution is sequential."
+        )
     )
     parser.add_argument("dataset", type=Path, help="Explicit input dataset directory")
     parser.add_argument(
@@ -36,6 +39,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         required=True,
         help="New output directory outside the dataset (parent must exist)",
+    )
+    parser.add_argument(
+        "--operation",
+        choices=PIPELINES,
+        default=DEFAULT_TRANSFORM.pipeline,
+        help="Versioned image pipeline (default: resize-grayscale-v1)",
     )
     parser.add_argument("--width", type=int, default=DEFAULT_TRANSFORM.width)
     parser.add_argument("--height", type=int, default=DEFAULT_TRANSFORM.height)
@@ -47,7 +56,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
-        config = TransformConfig(width=args.width, height=args.height)
+        config = transform_config(args.operation, args.width, args.height)
         manifest = build_manifest(args.dataset)
         result = (
             run_sequential(manifest, args.output, config)

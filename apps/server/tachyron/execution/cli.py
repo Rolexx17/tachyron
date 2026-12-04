@@ -22,9 +22,9 @@ from tachyron.execution.calibration import DEFAULT_CALIBRATION_POLICY
 from tachyron.execution.diagnostics import diagnose_execution
 from tachyron.execution.reuse import CalibrationReuseError
 from tachyron.execution.telemetry_storage import inspect_telemetry
-from tachyron.processing import ProcessingError, TransformConfig
+from tachyron.processing import ProcessingError, TransformConfig, transform_config
 from tachyron.processing.dataset import dataset_root, validate_relative
-from tachyron.processing.models import DEFAULT_TRANSFORM
+from tachyron.processing.models import DEFAULT_TRANSFORM, PIPELINES
 from tachyron.processing.processor import publish_bytes
 from tachyron.workers import WorkerExecutionError
 
@@ -109,6 +109,13 @@ def _parser() -> argparse.ArgumentParser:
     for operation in (run, adaptive):
         operation.add_argument("--width", type=int, default=DEFAULT_TRANSFORM.width)
         operation.add_argument("--height", type=int, default=DEFAULT_TRANSFORM.height)
+    run.add_argument(
+        "--operation",
+        choices=PIPELINES,
+        default=DEFAULT_TRANSFORM.pipeline,
+        help="Versioned image pipeline (default: resize-grayscale-v1); "
+        "adaptive and reuse support only resize-grayscale-v1",
+    )
     run.add_argument("--workers", type=int, choices=(1, 2, 4, 8), required=True)
     run.add_argument(
         "--telemetry",
@@ -197,7 +204,7 @@ def _command_summary(args: argparse.Namespace) -> tuple[dict[str, object], objec
         result = run_local(
             args.dataset,
             args.output,
-            TransformConfig(args.width, args.height),
+            transform_config(args.operation, args.width, args.height),
             args.workers,
             telemetry=args.telemetry,
         )

@@ -27,8 +27,8 @@ from tachyron.benchmarking.models import (
 )
 from tachyron.benchmarking.runner import run_experiment
 from tachyron.benchmarking.stats import summarize
-from tachyron.processing import TransformConfig, build_manifest
-from tachyron.processing.models import DEFAULT_TRANSFORM
+from tachyron.processing import build_manifest, transform_config
+from tachyron.processing.models import DEFAULT_TRANSFORM, PIPELINES
 from tachyron.workers import WorkerExecutionError
 
 
@@ -39,6 +39,7 @@ class Arguments(argparse.Namespace):
     dataset: Path
     input: Path
     output: Path
+    operation: str
     width: int
     height: int
     repetitions: int | None
@@ -70,6 +71,12 @@ def _arguments(argv: Sequence[str] | None) -> Arguments:
         required=True,
         type=Path,
         help="New experiment directory outside the dataset",
+    )
+    run.add_argument(
+        "--operation",
+        choices=PIPELINES,
+        default=DEFAULT_TRANSFORM.pipeline,
+        help="Versioned image pipeline (default: resize-grayscale-v1)",
     )
     run.add_argument("--width", type=int, default=DEFAULT_TRANSFORM.width)
     run.add_argument("--height", type=int, default=DEFAULT_TRANSFORM.height)
@@ -148,7 +155,7 @@ def _run(arguments: Arguments) -> Experiment:
             sampling_interval=config.sampling_interval,
             tiny=config.tiny,
         )
-    transform = TransformConfig(arguments.width, arguments.height)
+    transform = transform_config(arguments.operation, arguments.width, arguments.height)
     manifest = build_manifest(arguments.dataset)
     return run_experiment(manifest, arguments.output, transform, schedule)
 

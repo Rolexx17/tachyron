@@ -27,8 +27,8 @@ OUTPUT_LIMITS = ResourceLimits()
 
 
 def _pixel_digest(directory: Path, name: str, transform: TransformConfig) -> str:
-    """Hash canonical grayscale pixels after checking format, dimensions, and frame
-    count.
+    """Hash canonical decoded pixels after checking format, pipeline output mode,
+    dimensions, and frame count.
 
     Args:
         directory: Run or receipt directory associated with this operation.
@@ -39,8 +39,8 @@ def _pixel_digest(directory: Path, name: str, transform: TransformConfig) -> str
         Hexadecimal SHA-256 digest of the decoded pixels.
 
     Raises:
-        ValueError: Output must be a single-frame grayscale PNG at the requested
-            dimensions.
+        ValueError: Output must be a single-frame PNG in the pipeline output mode at
+            the requested dimensions.
     """
     data = read_input(directory, name, OUTPUT_LIMITS)
     with warnings.catch_warnings():
@@ -48,12 +48,13 @@ def _pixel_digest(directory: Path, name: str, transform: TransformConfig) -> str
         image = Image.open(BytesIO(data), formats=("PNG",))
     with image:
         if (
-            image.mode != "L"
+            image.mode != transform.output_mode
             or image.size != (transform.width, transform.height)
             or getattr(image, "n_frames", 1) != 1
         ):
             raise ValueError(
-                "Output must be a single-frame grayscale PNG at the requested dimensions"
+                "Output must be a single-frame PNG in the pipeline output mode at the "
+                "requested dimensions"
             )
         return hashlib.sha256(image.tobytes()).hexdigest()
 

@@ -25,7 +25,7 @@ from tachyron.processing import (
     ManifestEntry,
     ProcessingError,
     ResourceLimits,
-    TransformConfig,
+    transform_config,
 )
 from tachyron.processing.dataset import (
     dataset_root,
@@ -33,7 +33,7 @@ from tachyron.processing.dataset import (
     validate_manifest,
     validate_relative,
 )
-from tachyron.processing.models import ErrorCode
+from tachyron.processing.models import PIPELINES, ErrorCode
 from tachyron.processing.processor import publish_bytes
 
 EXECUTION_ADMISSION_FILENAME = "admission.json"
@@ -241,7 +241,7 @@ def _admission(data: dict[str, object]) -> DatasetManifest:
         or _integer(data["schema_version"]) != 1
         or data["mode"] != "local-execution-v1"
         or _integer(data["workers"]) not in {1, 2, 4, 8}
-        or data["pipeline"] != "resize-grayscale-v1"
+        or data["pipeline"] not in PIPELINES
         or created.utcoffset() != timedelta(0)
     ):
         raise ValueError("Invalid operational admission")
@@ -251,7 +251,9 @@ def _admission(data: dict[str, object]) -> DatasetManifest:
         or config["output_format"] != "PNG"
     ):
         raise ValueError("Invalid image configuration")
-    transform = TransformConfig(_integer(config["width"]), _integer(config["height"]))
+    transform = transform_config(
+        _string(data["pipeline"]), _integer(config["width"]), _integer(config["height"])
+    )
     _object(data["environment"])
     manifest = _manifest(data)
     manifest.limits.check_output(transform, len(manifest.entries))

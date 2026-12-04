@@ -217,7 +217,14 @@ uv run --locked --project apps/server --no-dev tachyron-benchmark run datasets/e
 uv run --locked --project apps/server --no-dev tachyron-benchmark compare results/benchmark/runs.json --output results/recomputed
 uv run --locked --project apps/server --no-dev tachyron-benchmark run datasets/example --output results/tiny-benchmark --width 4 --height 3 --tiny
 uv run --locked --project apps/server --no-dev tachyron-benchmark run datasets/example --output results/custom-benchmark --tiny --worker-counts 1 3 9
+uv run --locked --project apps/server --no-dev tachyron-benchmark run datasets/example --output results/rgb-benchmark --width 4 --height 3 --tiny --operation resize-rgb-v1
 ```
+
+`--operation` selects the [image pipeline](processing.md#image-contract); the
+default is `resize-grayscale-v1`. The context records it as `pipeline`, so runs
+with different operations have different context IDs and are never summarized as
+one scaling experiment. Sequential parity checks decoded pixels in the pipeline's
+output mode.
 
 The default run uses four warm-ups plus twenty measured executions. The fixed
 `--tiny` example uses four warm-ups plus four measured executions. The custom

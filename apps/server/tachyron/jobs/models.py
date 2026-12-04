@@ -25,8 +25,8 @@ from tachyron.benchmarking.models import (
     ParityBenchmarkConfig,
 )
 from tachyron.benchmarking.stats import WorkerSummary, summarize
-from tachyron.processing import TransformConfig
-from tachyron.processing.models import DEFAULT_TRANSFORM
+from tachyron.processing import TransformConfig, transform_config
+from tachyron.processing.models import DEFAULT_TRANSFORM, PipelineId
 
 DatasetId = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,63}$")]
 JobState = Literal["QUEUED", "RUNNING", "COMPLETED", "FAILED", "CANCELLED"]
@@ -46,7 +46,7 @@ class RunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     dataset_id: DatasetId
-    operation: Literal["resize-grayscale-v1"] = "resize-grayscale-v1"
+    operation: PipelineId = "resize-grayscale-v1"
     width: int = Field(default=DEFAULT_TRANSFORM.width, ge=1, le=4096)
     height: int = Field(default=DEFAULT_TRANSFORM.height, ge=1, le=4096)
     repetitions: int = Field(default=DEFAULT_CONFIG.repetitions, ge=1, le=20)
@@ -118,12 +118,12 @@ class RunRequest(BaseModel):
         )
 
     def transform(self) -> TransformConfig:
-        """Return the established lossless image pipeline configuration.
+        """Return the selected lossless image pipeline configuration.
 
         Returns:
-            Validated output dimensions and format.
+            Validated pipeline, output dimensions and format.
         """
-        return TransformConfig(self.width, self.height)
+        return transform_config(self.operation, self.width, self.height)
 
 
 class DatasetInfo(BaseModel):

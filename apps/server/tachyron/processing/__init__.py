@@ -12,7 +12,9 @@ from tachyron.processing.models import (
     ManifestEntry,
     ProcessingError,
     ResourceLimits,
+    RgbTransformConfig,
     TransformConfig,
+    transform_config,
 )
 from tachyron.processing.processor import process_image, publish_bytes
 
@@ -23,12 +25,14 @@ __all__ = [
     "ManifestEntry",
     "ProcessingError",
     "ResourceLimits",
+    "RgbTransformConfig",
     "TransformConfig",
     "build_manifest",
     "finish_run",
     "prepare_run",
     "process_image",
     "run_sequential",
+    "transform_config",
 ]
 
 

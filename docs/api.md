@@ -111,9 +111,15 @@ paths. `429 queue_full` and `503` storage/coordinator failures include
 Malformed stored model documents return `503 history_unavailable` rather than
 serving invented or inconsistent results.
 
-Requests select only `resize-grayscale-v1`, width/height 1–4096, repetitions 5–20
+Requests select an `operation` of `resize-grayscale-v1` (default) or
+`resize-rgb-v1`, width/height 1–4096, repetitions 5–20
 (1–20 with explicit `tiny: true`), seed 0–2³²−1, and sampling interval 0.01–10 s.
 The existing aggregate output-pixel limit is also enforced before admission.
+Unknown operations return `422`. Job history keeps the selected `operation`, and
+metrics contexts record it as `pipeline`. Jobs with different operations never
+share a context ID, so their results are never compared as one experiment. For
+example, `{"dataset_id":"example","operation":"resize-rgb-v1","tiny":true,"repetitions":1}`
+benchmarks color-preserving output.
 
 Set `"include_sequential": true` to run schema v3 with the same default or
 custom pool sizes plus direct sequential execution. Job requests with the
