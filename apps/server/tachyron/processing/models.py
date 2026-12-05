@@ -77,6 +77,20 @@ class TransformConfig:
         if self.output_format not in ("PNG",):
             raise ValueError("Only lossless PNG output is supported")
 
+    def max_output_bytes(self) -> int:
+        """Bound one encoded PNG from this transform, for verifying generated outputs.
+
+        PNG prefixes every row of raw samples with a filter byte. Deflate expands
+        incompressible data by well under 0.1%, and IDAT framing adds 12 bytes per
+        chunk. The bound allows 1/256 of the filtered size plus 64 KiB for both.
+
+        Returns:
+            Upper bound in bytes: about 16 MiB for 4096 x 4096 grayscale and 48 MiB
+            for RGB.
+        """
+        filtered = self.height * (self.width * self.output_channels + 1)
+        return filtered + filtered // 256 + 64 * 1024
+
 
 @dataclass(frozen=True, slots=True)
 class RgbTransformConfig(TransformConfig):

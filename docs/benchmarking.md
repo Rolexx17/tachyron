@@ -93,6 +93,9 @@ field. Null means verification evidence is unavailable. Otherwise
 `missing_result`, `missing_output`, `invalid_output`, `pixel_mismatch`,
 or `image_failure`. Use each batch's `run.json` and the ordered manifest
 for paths. `unexpected_output` reports extra output or invalid coverage.
+Each output is read under a bound derived from its transform, about 16 MiB for a
+4096×4096 grayscale PNG and 48 MiB for RGB, rather than the 32 MiB compressed
+input cap, so valid large RGB outputs verify.
 For a fully verified batch, `pixels_sha256` hashes the concatenated
 lowercase SHA-256 hex digests of decoded pixel bytes in manifest order.
 Encoding details are excluded. Inspection checks reported coverage and

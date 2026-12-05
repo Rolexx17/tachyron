@@ -23,8 +23,6 @@ from tachyron.processing import (
 from tachyron.processing.dataset import read_input
 from tachyron.processing.processor import output_filename
 
-OUTPUT_LIMITS = ResourceLimits()
-
 
 def _pixel_digest(directory: Path, name: str, transform: TransformConfig) -> str:
     """Hash canonical decoded pixels after checking format, pipeline output mode,
@@ -42,7 +40,9 @@ def _pixel_digest(directory: Path, name: str, transform: TransformConfig) -> str
         ValueError: Output must be a single-frame PNG in the pipeline output mode at
             the requested dimensions.
     """
-    data = read_input(directory, name, OUTPUT_LIMITS)
+    # Outputs are bounded by their transform, not by the compressed input file cap.
+    limits = ResourceLimits(max_file_bytes=transform.max_output_bytes())
+    data = read_input(directory, name, limits)
     with warnings.catch_warnings():
         warnings.simplefilter("error", Image.DecompressionBombWarning)
         image = Image.open(BytesIO(data), formats=("PNG",))
