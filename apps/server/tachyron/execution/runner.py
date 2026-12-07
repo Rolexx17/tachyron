@@ -282,10 +282,10 @@ def _run_manifest(
             outcome: Validated image result, including its success or failure evidence.
         """
         publish_outcome(directory, execution_id, index, outcome)
-        if live is not None:
-            live.acknowledge(outcome)
         if on_acknowledged is not None:
             on_acknowledged()
+        if live is not None:
+            live.acknowledge(outcome)
 
     try:
         start = perf_counter()

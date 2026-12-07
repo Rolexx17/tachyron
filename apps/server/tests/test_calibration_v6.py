@@ -5,6 +5,7 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 
@@ -17,6 +18,7 @@ from tachyron.execution.calibration import (
     candidate_schedule,
     select_supported_workers,
 )
+from tachyron.execution.live import LiveTelemetry, TrialScope
 from tachyron.execution.reuse import CalibrationReuseError, run_reusing_calibration
 from tachyron.processing import (
     DatasetManifest,
@@ -197,16 +199,29 @@ def test_recorded_windows_trials_select_eight_workers() -> None:
     assert (choice.status, choice.workers) == ("SELECTED", 8)
 
 
-def test_runner_reports_each_acknowledgement_after_publication(tmp_path: Path) -> None:
-    """The observation hook runs after the outcome record is durable.
+def test_first_acknowledgement_excludes_live_progress_latency(tmp_path: Path) -> None:
+    """Measure first acknowledgement at publication before the live update.
 
     Args:
         tmp_path: Pytest-managed temporary workspace for the case.
     """
     root = image_dataset(tmp_path / "input", 3)
-    records = tmp_path / "out" / "records"
-    calls: list[int] = []
+    manifest = build_manifest(root)
+    live = LiveTelemetry("test-run", "adaptive", manifest.sha256, len(manifest.entries))
+    clock = Clock()
+    publish_outcome = runner.publish_outcome
+    acknowledge = live.acknowledge
     seen: list[int] = []
+
+    def timed_publication(
+        directory: Path, execution_id: str, index: int, outcome: ImageOutcome
+    ) -> None:
+        publish_outcome(directory, execution_id, index, outcome)
+        clock.now += 1.0
+
+    def delayed_progress(outcome: ImageOutcome) -> None:
+        clock.now += 10.0
+        acknowledge(outcome)
 
     def account(
         manifest: DatasetManifest,
@@ -242,17 +257,29 @@ def test_runner_reports_each_acknowledgement_after_publication(tmp_path: Path) -
             seen.append(len(tuple((directory / "records").iterdir())))
         return PoolAccounting(tuple(outcomes), frozenset(), False, None)
 
-    with pytest.MonkeyPatch.context() as patch:
+    with (
+        pytest.MonkeyPatch.context() as patch,
+        adaptive._record_first_acknowledgement() as first,
+    ):
+        patch.setattr(adaptive, "perf_counter", lambda: clock.now)
+        patch.setattr(adaptive.Sampler, "start", Mock())
+        patch.setattr(adaptive.Sampler, "stop", Mock(return_value=observations()))
         patch.setattr(runner, "run_accounted", account)
-        result = runner._run_manifest(
-            build_manifest(root),
+        patch.setattr(runner, "publish_outcome", timed_publication)
+        patch.setattr(live, "acknowledge", delayed_progress)
+        result, elapsed, _ = adaptive._measure(
+            manifest,
             tmp_path / "out",
             TransformConfig(2, 2),
             1,
-            on_acknowledged=lambda: calls.append(len(tuple(records.iterdir()))),
+            lambda: False,
+            live=live,
+            trial=TrialScope(0, 0),
         )
     assert result.state == "COMPLETED"
-    assert calls == [1, 2, 3] == seen
+    assert seen == [1, 2, 3]
+    assert elapsed == pytest.approx(33.0)
+    assert first == [1.0]
 
 
 def _v6_run(tmp_path: Path, count: int = 320) -> Path:
