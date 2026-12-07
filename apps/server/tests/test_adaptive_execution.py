@@ -40,6 +40,7 @@ from tachyron.workers import operational
 from tachyron.workers.operational import PoolAccounting
 from tachyron.workers.telemetry import WorkerTelemetry
 from tests.benchmark_helpers import example_experiment, make_manifest
+from tests.calibration_helpers import record_first_acknowledgement
 from tests.test_adaptive_sampling import image_dataset
 from tests.test_calibration import observations
 from tests.test_workers import crash_in_worker
@@ -168,6 +169,8 @@ def controlled(monkeypatch: pytest.MonkeyPatch) -> Clock:
         clock.now += seconds
         if directory.name.startswith("trial-"):
             clock.trial_count += 1
+            # Same model: fixed startup, then one image before the first output.
+            record_first_acknowledgement(0.2 + 0.05 / workers)
         return result, seconds, observations()
 
     monkeypatch.setattr(adaptive, "perf_counter", lambda: clock.now)

@@ -22,6 +22,7 @@ from tachyron.execution.calibration import (
     METHOD,
     METHOD_V3,
     METHOD_V4,
+    METHOD_V5,
     WORKERS,
     candidate_schedule,
     select_supported_workers,
@@ -188,7 +189,7 @@ def test_small_work_bypasses_profiling_and_trials(
     assert result.execution.counts["succeeded"] == 96
     assert controlled.trial_count == 0
     profile.assert_not_called()
-    assert inspect_adaptive(tmp_path / "output")["mode"] == "adaptive-calibration-v5"
+    assert inspect_adaptive(tmp_path / "output")["mode"] == "adaptive-calibration-v6"
 
 
 def four_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -454,7 +455,7 @@ def test_progressive_receipts_reject_semantic_corruption_even_with_valid_hash(
         inspect_adaptive(directory)
 
 
-@pytest.mark.parametrize("version", [2, 3, 4])
+@pytest.mark.parametrize("version", [2, 3, 4, 5])
 def test_legacy_schemas_remain_inspectable(
     tmp_path: Path, controlled: Clock, version: int
 ) -> None:
@@ -473,7 +474,7 @@ def test_legacy_schemas_remain_inspectable(
     admission_path = directory / "adaptive-admission.json"
     admission = json.loads(admission_path.read_text())
     admission["mode"] = f"adaptive-calibration-v{version}"
-    admission["method"] = {2: METHOD, 3: METHOD_V3, 4: METHOD_V4}[version]
+    admission["method"] = {2: METHOD, 3: METHOD_V3, 4: METHOD_V4, 5: METHOD_V5}[version]
     if version == 2:
         del admission["policy"]["max_trial_images"]
     admission_path.write_bytes(encode(admission))

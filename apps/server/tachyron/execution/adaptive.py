@@ -5,7 +5,9 @@ import hashlib
 import logging
 import shutil
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from time import perf_counter
@@ -23,14 +25,14 @@ from tachyron.execution.adaptive_storage import (
 from tachyron.execution.calibration import (
     ADAPTIVE_MODE,
     DEFAULT_CALIBRATION_POLICY,
-    METHOD_V5,
+    METHOD_V6,
     PROFILE_BYTES,
     CalibrationPolicy,
     Selection,
     Trial,
-    _estimate,
     candidate_schedule,
-    select_supported_workers,
+    estimate_with_startup_fallback,
+    select_startup_isolated_workers,
     trial_image_budget,
 )
 from tachyron.execution.live import LiveTelemetry, TrialScope
@@ -61,6 +63,27 @@ from tachyron.processing.processor import publish_bytes
 from tachyron.workers import WorkerExecutionError
 
 logger = logging.getLogger(__name__)
+
+#: Per-trial sink for the first committed acknowledgement, set only while a
+#: calibration trial is measured so _measure keeps its signature and result.
+_FIRST_ACKNOWLEDGEMENT: ContextVar[list[float] | None] = ContextVar(
+    "tachyron_first_acknowledgement", default=None
+)
+
+
+@contextmanager
+def _record_first_acknowledgement() -> Generator[list[float]]:
+    """Collect seconds from measurement start to the first committed outcome.
+
+    Yields:
+        A list that holds at most one elapsed time after the measurement.
+    """
+    sink: list[float] = []
+    token = _FIRST_ACKNOWLEDGEMENT.set(sink)
+    try:
+        yield sink
+    finally:
+        _FIRST_ACKNOWLEDGEMENT.reset(token)
 
 
 @dataclass(frozen=True)
@@ -219,6 +242,13 @@ def _measure(
         Execution result, elapsed wall time in seconds, and sampled resources.
     """
     start = perf_counter()
+    sink = _FIRST_ACKNOWLEDGEMENT.get()
+
+    def acknowledged() -> None:
+        """Record only the first committed acknowledgement after measurement start."""
+        if sink is not None and not sink:
+            sink.append(perf_counter() - start)
+
     sampler = Sampler(0.1)
     sampler.start()
     try:
@@ -230,6 +260,7 @@ def _measure(
             cancelled=cancelled,
             live=live,
             trial=trial,
+            on_acknowledged=acknowledged,
         )
     finally:
         resources = sampler.stop(start, perf_counter())
@@ -275,16 +306,17 @@ def _measure_candidate_block(
         )
         trial_name = f"trial-{len(trials):03d}"
         try:
-            result, seconds, telemetry = _measure(
-                subset,
-                directory / trial_name,
-                config,
-                workers,
-                control.stopped,
-                **_measurement_options(
-                    control.live, TrialScope(len(trials), repetition)
-                ),
-            )
+            with _record_first_acknowledgement() as first:
+                result, seconds, telemetry = _measure(
+                    subset,
+                    directory / trial_name,
+                    config,
+                    workers,
+                    control.stopped,
+                    **_measurement_options(
+                        control.live, TrialScope(len(trials), repetition)
+                    ),
+                )
         except KeyboardInterrupt:
             control.requested = True
             return tuple(trials), "calibration_stopped", trial_name
@@ -304,6 +336,7 @@ def _measure_candidate_block(
                 telemetry,
                 current.candidates,
                 current.memory_budget_mib,
+                first[0] if first else None,
             )
         )
         if result.cancel_requested and not control.budget_reached:
@@ -374,10 +407,13 @@ def _progressive_trials(
         costs.append(perf_counter() - start)
         if (
             worker == policy.fallback_workers
-            and _estimate(worker, trials, len(manifest.entries), policy) is None
+            and estimate_with_startup_fallback(
+                worker, trials, len(manifest.entries), policy
+            )
+            is None
         ):
             return trials, "baseline_evidence_inadequate", None
-        comparison = select_supported_workers(
+        comparison = select_startup_isolated_workers(
             trials,
             len(manifest.entries),
             resources.candidates,
@@ -517,7 +553,7 @@ def _calibrate(
             "INCONCLUSIVE", policy.fallback_workers, reason or "cancelled"
         )
     else:
-        selection = select_supported_workers(
+        selection = select_startup_isolated_workers(
             trials,
             len(manifest.entries),
             resources.candidates,
@@ -791,7 +827,7 @@ def _run_adaptive_manifest(
         "config": asdict(config),
         "limits": asdict(limits),
         "policy": asdict(policy),
-        "method": METHOD_V5,
+        "method": METHOD_V6,
         "manifest": {
             "sha256": manifest.sha256,
             "total_bytes": manifest.total_bytes,

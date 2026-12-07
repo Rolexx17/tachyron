@@ -207,6 +207,7 @@ def _run_manifest(
     live: LiveTelemetry | None = None,
     trial: TrialScope | None = None,
     calibration_reuse: CalibrationReuse | None = None,
+    on_acknowledged: Callable[[], None] | None = None,
 ) -> ExecutionResult:
     """Run a frozen manifest while the caller owns the cooperative workload lock.
 
@@ -221,6 +222,8 @@ def _run_manifest(
         trial: Scope identifying a calibration measurement in the live view.
         calibration_reuse: Validated link to a source calibration for reuse, when
             applicable.
+        on_acknowledged: Optional observation hook called after each outcome is
+            durably published; it cannot affect accounting.
 
     Returns:
         Known outcomes in manifest order and the observed execution state.
@@ -281,6 +284,8 @@ def _run_manifest(
         publish_outcome(directory, execution_id, index, outcome)
         if live is not None:
             live.acknowledge(outcome)
+        if on_acknowledged is not None:
+            on_acknowledged()
 
     try:
         start = perf_counter()

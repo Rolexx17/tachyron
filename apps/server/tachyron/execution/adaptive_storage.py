@@ -2,6 +2,7 @@
 """Fail-closed inspection of adaptive policy and its linked operational evidence."""
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Literal, cast
@@ -20,6 +21,7 @@ from tachyron.execution.calibration import (
     METHOD_V3,
     METHOD_V4,
     METHOD_V5,
+    METHOD_V6,
     WORKERS,
     CalibrationPolicy,
     Estimate,
@@ -27,6 +29,7 @@ from tachyron.execution.calibration import (
     Trial,
     candidate_schedule,
     select_progressive_workers,
+    select_startup_isolated_workers,
     select_supported_workers,
     select_workers,
     trial_image_budget,
@@ -83,21 +86,28 @@ _CALIBRATION_FIELDS = {
     "adaptive-calibration-v2": _CALIBRATION_V2_FIELDS,
     "adaptive-calibration-v3": _PROGRESSIVE_FIELDS,
     "adaptive-calibration-v4": _PROGRESSIVE_FIELDS,
+    "adaptive-calibration-v5": _PROGRESSIVE_FIELDS,
     ADAPTIVE_MODE: _PROGRESSIVE_FIELDS,
 }
 _METHODS = {
     "adaptive-calibration-v2": METHOD,
     "adaptive-calibration-v3": METHOD_V3,
     "adaptive-calibration-v4": METHOD_V4,
-    ADAPTIVE_MODE: METHOD_V5,
+    "adaptive-calibration-v5": METHOD_V5,
+    ADAPTIVE_MODE: METHOD_V6,
 }
 
 
-_SELECTORS = {
+Selector = Callable[
+    [tuple[Trial, ...], int, tuple[int, ...], CalibrationPolicy, float, float],
+    Selection,
+]
+_SELECTORS: dict[str, Selector] = {
     "adaptive-calibration-v2": select_workers,
     "adaptive-calibration-v3": select_progressive_workers,
     "adaptive-calibration-v4": select_supported_workers,
-    ADAPTIVE_MODE: select_supported_workers,
+    "adaptive-calibration-v5": select_supported_workers,
+    ADAPTIVE_MODE: select_startup_isolated_workers,
 }
 
 
@@ -274,11 +284,36 @@ def _selection(value: object) -> Selection:
     )
 
 
+def _first_acknowledgement(
+    item: dict[str, object], state: object, seconds: float, mode: str
+) -> float | None:
+    """Read the v6 startup split; earlier methods never recorded it.
+
+    Args:
+        item: Exact trial fields for the recorded method.
+        state: Trial state confirmed against its execution receipt.
+        seconds: Validated trial duration.
+        mode: Recorded calibration method.
+
+    Raises:
+        ValueError: Trial contradicts its operational evidence.
+    """
+    if mode != ADAPTIVE_MODE:
+        return None
+    value = _optional_number(item["first_acknowledgement_seconds"])
+    if (value is None and state == "COMPLETED") or (
+        value is not None and not 0 < value <= seconds
+    ):
+        raise ValueError("Trial contradicts its operational evidence")
+    return value
+
+
 def _trials(
     directory: Path,
     data: dict[str, object],
     manifest: DatasetManifest,
     policy: CalibrationPolicy,
+    mode: str,
 ) -> tuple[Trial, ...]:
     """Read trials in order and match each one against its retained execution evidence.
 
@@ -287,12 +322,16 @@ def _trials(
         data: Bytes or decoded fields being consumed at this boundary.
         manifest: Frozen ordered input entries and their resource limits.
         policy: Calibration settings and resource budget for this selection.
+        mode: Recorded calibration method, which fixes the trial fields.
 
     Raises:
         ValueError: Invalid sample identity. Excessive calibration trials. Invalid
             trial schedule. Trial contradicts its operational evidence. Duplicate
             trial identity.
     """
+    keys = {field.name for field in fields(Trial)}
+    if mode != ADAPTIVE_MODE:
+        keys.discard("first_acknowledgement_seconds")
     names = tuple(_string(name) for name in _array(data["sample_paths"]))
     entries = {entry.relative_path: entry for entry in manifest.entries}
     if (
@@ -306,7 +345,7 @@ def _trials(
         raise ValueError("Excessive calibration trials")
     results: list[Trial] = []
     for index, value in enumerate(values):
-        item = _exact(value, {field.name for field in fields(Trial)})
+        item = _exact(value, keys)
         count = _integer(item["sample_count"])
         if (
             _integer(item["index"]) != index
@@ -349,6 +388,7 @@ def _trials(
                 parse_telemetry(item["resources"]),
                 feasible,
                 budget,
+                _first_acknowledgement(item, actual.state, seconds, mode),
             )
         )
     if len(
@@ -694,7 +734,7 @@ def _validate_calibration_decision(
     """
     resources = _resources(calibration["resources"])
     selection = _selection(calibration["selection"])
-    trials = _trials(directory, calibration, manifest, policy)
+    trials = _trials(directory, calibration, manifest, policy, mode)
     if mode != "adaptive-calibration-v2":
         _progressive_evidence(
             calibration,

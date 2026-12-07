@@ -2,6 +2,7 @@
 """Versioned, conservative estimates for local operational worker selection."""
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from statistics import median
 from typing import Literal
@@ -88,6 +89,9 @@ class Trial:
     resources: Telemetry
     feasible_workers: tuple[int, ...] = ()
     memory_budget_mib: float | None = None
+    #: Seconds from trial start to the first durably committed acknowledgement.
+    #: Recorded from adaptive-calibration-v6; None for earlier methods or no output.
+    first_acknowledgement_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -113,6 +117,10 @@ class Selection:
     estimated_workflow_seconds: float | None = None
     estimated_fixed_seconds: float | None = None
     amortized_gain_supported: bool | None = None
+
+
+#: Versioned per-worker projection from complete calibration evidence.
+Estimator = Callable[[int, tuple[Trial, ...], int, CalibrationPolicy], Estimate | None]
 
 
 def _estimate(
@@ -182,6 +190,8 @@ def select_workers(
     policy: CalibrationPolicy,
     calibration_seconds: float,
     setup_seconds: float,
+    *,
+    estimator: Estimator = _estimate,
 ) -> Selection:
     """Minimize projected completion time among empirically supported candidates.
 
@@ -197,11 +207,12 @@ def select_workers(
         policy: Calibration settings and resource budget for this selection.
         calibration_seconds: Observed calibration duration in seconds.
         setup_seconds: Observed setup duration in seconds.
+        estimator: Versioned per-worker projection; defaults to the v2-v5 fit.
     """
     estimates = tuple(
         value
         for worker in candidates
-        if (value := _estimate(worker, trials, count, policy)) is not None
+        if (value := estimator(worker, trials, count, policy)) is not None
     )
     fallback = next(
         (value for value in estimates if value.workers == policy.fallback_workers), None
@@ -309,6 +320,8 @@ def select_progressive_workers(
     policy: CalibrationPolicy,
     calibration_seconds: float,
     setup_seconds: float,
+    *,
+    estimator: Estimator = _estimate,
 ) -> Selection:
     """Apply unchanged evidence gates to complete configurations; retain all trials.
 
@@ -322,6 +335,7 @@ def select_progressive_workers(
         policy: Calibration settings and resource budget for this selection.
         calibration_seconds: Observed calibration duration in seconds.
         setup_seconds: Observed setup duration in seconds.
+        estimator: Versioned per-worker projection; defaults to the v2-v5 fit.
     """
     required = {
         (size, repetition)
@@ -350,7 +364,13 @@ def select_progressive_workers(
             "INCONCLUSIVE", policy.fallback_workers, "incomplete_observations"
         )
     return select_workers(
-        evidence, count, complete, policy, calibration_seconds, setup_seconds
+        evidence,
+        count,
+        complete,
+        policy,
+        calibration_seconds,
+        setup_seconds,
+        estimator=estimator,
     )
 
 
@@ -361,7 +381,6 @@ METHOD_V4: dict[str, object] = {
 }
 
 
-ADAPTIVE_MODE = "adaptive-calibration-v5"
 METHOD_V5: dict[str, object] = {
     **METHOD_V4,
     "header_profiling": "per-path-with-distinct-identity-overflow-v1",
@@ -376,6 +395,8 @@ def select_supported_workers(
     policy: CalibrationPolicy,
     calibration_seconds: float,
     setup_seconds: float,
+    *,
+    estimator: Estimator = _estimate,
 ) -> Selection:
     """Keep completed evidence when another candidate is interrupted by its budget.
 
@@ -390,6 +411,7 @@ def select_supported_workers(
         policy: Calibration settings and resource budget for this selection.
         calibration_seconds: Observed calibration duration in seconds.
         setup_seconds: Observed setup duration in seconds.
+        estimator: Versioned per-worker projection; defaults to the v2-v5 fit.
     """
     if any(trial.state not in {"COMPLETED", "CANCELLED"} for trial in trials):
         return Selection(
@@ -404,5 +426,145 @@ def select_supported_workers(
     )
     evidence = tuple(trial for trial in trials if trial.workers in eligible)
     return select_progressive_workers(
-        evidence, count, eligible, policy, calibration_seconds, setup_seconds
+        evidence,
+        count,
+        eligible,
+        policy,
+        calibration_seconds,
+        setup_seconds,
+        estimator=estimator,
+    )
+
+
+ADAPTIVE_MODE = "adaptive-calibration-v6"
+METHOD_V6: dict[str, object] = {
+    **METHOD_V5,
+    "model": "total-duration-fit-else-post-first-acknowledgement-fit-v1",
+    "startup": "pre-first-acknowledgement-observed-range-counted-once-v1",
+    "relative_range_applies_to": "total-seconds-then-seconds-after-first-acknowledgement",
+    "selection": "complete-measured-candidates-with-sunk-calibration-v6",
+}
+
+
+def estimate_startup_isolated(
+    workers: int, trials: tuple[Trial, ...], count: int, policy: CalibrationPolicy
+) -> Estimate | None:
+    """Fit per-image cost after the first committed output; bound startup once.
+
+    Each trial splits at its first committed acknowledgement. The interval before
+    it holds pool startup, scheduling and the first image: a fixed cost paid once
+    per run. The unchanged 25% range gate and min/max slope bounds apply to the
+    interval after it. The observed startup range enters each bound once instead
+    of vetoing the per-image fit. Bounds are not confidence intervals.
+
+    Args:
+        workers: Requested process count.
+        trials: Measured calibration trials in execution order.
+        count: Total inputs in the full workload.
+        policy: Calibration settings and resource budget for this selection.
+
+    Returns:
+        The matching result, or None when evidence is unavailable.
+    """
+    sizes = (policy.sample_files // 2, policy.sample_files)
+    measured = [
+        trial
+        for trial in trials
+        if trial.workers == workers and trial.sample_count in sizes
+    ]
+    if any(
+        {trial.repetition for trial in measured if trial.sample_count == size}
+        != set(range(policy.repetitions))
+        for size in sizes
+    ):
+        return None
+    startups: list[float] = []
+    groups: list[list[float]] = [[], []]
+    for trial in measured:
+        first = trial.first_acknowledgement_seconds
+        if (
+            first is None
+            or not finite(first, 0.000001)
+            or not finite(trial.seconds, 0.000001)
+            or first >= trial.seconds
+        ):
+            return None
+        startups.append(first)
+        groups[sizes.index(trial.sample_count)].append(trial.seconds - first)
+    for values in groups:
+        if len(values) != policy.repetitions:
+            return None
+        if (max(values) - min(values)) / median(values) > 0.25:
+            return None
+    small, large = groups
+    distance = sizes[1] - sizes[0]
+    slope = (median(large) - median(small)) / distance
+    lower = (min(large) - max(small)) / distance
+    upper = (max(large) - min(small)) / distance
+    startup = median(startups) + median(small) - slope * sizes[0]
+    if lower <= 0 or startup < 0:
+        return None
+    remaining = count - sizes[1]
+    return Estimate(
+        workers,
+        median(startups) + median(large) + remaining * slope,
+        min(startups) + min(large) + remaining * lower,
+        max(startups) + max(large) + remaining * upper,
+        startup,
+        slope,
+    )
+
+
+def estimate_with_startup_fallback(
+    workers: int, trials: tuple[Trial, ...], count: int, policy: CalibrationPolicy
+) -> Estimate | None:
+    """Keep every v5 fit; isolate startup only when the total-duration fit fails.
+
+    With many workers, later worker startups follow the first acknowledgement.
+    The interval after it can then vary more, relative to its shorter median,
+    than the total duration does. Trying the v5 fit first means v6 never loses a
+    fit that v5 accepted. The startup-isolated fit rescues cases where one-time
+    startup jitter alone vetoed the total-duration fit.
+
+    Args:
+        workers: Requested process count.
+        trials: Measured calibration trials in execution order.
+        count: Total inputs in the full workload.
+        policy: Calibration settings and resource budget for this selection.
+
+    Returns:
+        The matching result, or None when evidence is unavailable.
+    """
+    total = _estimate(workers, trials, count, policy)
+    if total is not None:
+        return total
+    return estimate_startup_isolated(workers, trials, count, policy)
+
+
+def select_startup_isolated_workers(
+    trials: tuple[Trial, ...],
+    count: int,
+    candidates: tuple[int, ...],
+    policy: CalibrationPolicy,
+    calibration_seconds: float,
+    setup_seconds: float,
+) -> Selection:
+    """Apply the v5 evidence gates with the v6 startup-fallback projection.
+
+    Args:
+        trials: Measured calibration trials in execution order.
+        count: Total inputs in the full workload.
+        candidates: Feasible worker counts available for selection.
+        policy: Calibration settings and resource budget for this selection.
+        calibration_seconds: Observed calibration duration in seconds.
+        setup_seconds: Observed setup duration in seconds.
+    """
+    return select_supported_workers(
+        trials,
+        count,
+        candidates,
+        policy,
+        calibration_seconds,
+        setup_seconds,
+        estimator=estimate_with_startup_fallback,
     )
