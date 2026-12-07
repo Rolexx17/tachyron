@@ -200,6 +200,77 @@ coordinated replacement of the service certificates, matching keys and worker
 pins, followed by authenticated verification and a reviewed ownership
 transition.
 
+## Back up and restore standalone data
+
+Use the launcher to stop the managed source deployment before creating its
+backup. Pause new submissions and let work finish first. The commands below
+use the default source project and a new destination. Set `--archive` to the
+direct, absolute path of a new local directory under an existing parent you
+control, outside the checkout. Keep the original backend and dashboard images
+available by image ID.
+
+```sh
+python -m scripts.compose_launch stop
+python -m scripts.compose_backup backup --archive /private/tachyron-archive
+python -m scripts.compose_backup verify --archive /private/tachyron-archive
+python -m scripts.compose_backup restore --archive /private/tachyron-archive --project tachyron-recovered --manifest-sha256 "$TRUSTED_MANIFEST_SHA256"
+python -m scripts.compose_launch status --project tachyron-recovered
+python -m scripts.compose_launch resume --project tachyron-recovered
+```
+
+Keep the `backup-manifest-sha256` printed by `backup` in a trusted record
+separate from the archive. Set `TRUSTED_MANIFEST_SHA256` from that record before
+restore. You can also supply `--manifest-sha256` to offline `verify` to check
+the same record.
+
+Repeat the original `--project` on `stop` and `backup` for a named source.
+If the source used an explicit `--env-file`, use that same file for `stop`,
+`backup`, `restore`, `status` and `resume`. Keep the same effective
+interpolation and the same checkout, Git revision and local Docker engine.
+Restore needs two available bridge allocations for the fresh project. It
+creates a stopped deployment with a new receipt and leaves its startup to
+`resume`. Only one standalone dashboard can use the loopback port at a time.
+
+| Mode       | Consistency set and restore topology                                                                                                                                                                                                                                                                                                                                                                                          |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Standalone | The single `state` volume contains the SQLite import catalog, managed dataset objects, benchmark history and experiment files, execution receipts, and published outputs. Restore supports a fresh Compose project on the original local engine and checkout using the archived image IDs. Active connections, work queues in memory, container logs, and runtime telemetry are outside the volume.                           |
+| Batch      | A verified backup would require a coordinated Cassandra replica snapshot, original replica and quorum identity, sealed coordinator manifest and workload identity, plus all committed result blobs reconciled with authoritative terminal rows. A fresh project does not establish replica identity, quorum continuity, or fencing of the original owner. [Batch recovery contract](distributed-batch.md)                     |
+| Stream     | A verified backup would also require a consistent JetStream stream and durable consumer position, reconciled Cassandra terminal outcomes and coordinator blobs, and the durable producer outbox with accepted and indeterminate publish receipts. Stopping the consumer leaves upstream and broker state to reconcile. A cloned volume lock cannot fence an original owner. [Stream recovery contract](distributed-stream.md) |
+
+The backup command requires a completed ownership receipt, observed shutdown
+and exclusive attachment of the persistent volume. An isolated read-only
+helper checks SQLite schema version, integrity and foreign keys, requires a
+stopped rollback-mode database without sidecars or unfinished job or import
+state, and checks retained dataset bytes and execution evidence. It rejects
+unconfirmed execution receipts. A deployment with such receipts may require
+application-level investigation before backup.
+
+The private archive contains `state.bin` and a completion marker called
+`manifest.json`. The versioned stream records the managed path inventory,
+owner and group contract (Linux UID/GID 10001), permission bits, modification
+times, and hard links. Its limit is 8 GiB of regular-file data and 65,536
+entries. The manifest binds the payload SHA-256, size and entry count to
+the observed source resources, revision, immutable image IDs and Compose
+configuration fingerprint. Offline `verify` checks the archive structure
+and digest. Restore also requires the manifest digest from the separately
+trusted record. Protect the archive as sensitive application data. The digest
+check relies on the provenance of the trusted record. The archive is unencrypted.
+
+Restore validates the archive and compatibility before reserving a destination.
+Existing project resources, receipts and destination image tags are refused.
+The helper writes only inside the newly created volume, reruns the application
+checks and compares the restored payload hash before the launcher completes the
+destination receipt. The original archive is retained. If backup is interrupted,
+an archive without a valid completion marker is unusable. If restore is
+interrupted, preserve the pending receipt and project for inspection. Choose
+another unused project for a separate restore attempt. The workflow assumes
+exclusive administrative control of the selected deployment during both
+commands, including any direct Docker access. Keep the archive and its parents
+under your control and avoid concurrent archive edits.
+
+This workflow refuses batch and stream. Their supported recovery continues
+to use the retained resources and original topology described above.
+
 ### Docker network capacity
 
 Stopped containers and named networks remain attached to the project and can

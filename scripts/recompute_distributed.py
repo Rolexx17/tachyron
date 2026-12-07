@@ -3,8 +3,12 @@
 
 import argparse
 import json
+import os
+import re
+import stat
 import sys
 from collections import Counter
+from hashlib import sha256
 from itertools import pairwise
 from math import isclose
 from pathlib import Path
@@ -25,6 +29,8 @@ else:
     from verify_topology_evidence import verify_topology
 
 _LEDGER_STALE_SECONDS = 12
+# Match the distributed transfer limit without importing runtime dependencies.
+_MAX_RESULT_BYTES = 32 * 1024 * 1024
 _SOURCE_IDENTITIES = {
     "configuration": ("configuration", "operator_preview_config"),
     "ledger": ("runtime", "cassandra_task_ledger"),
@@ -38,6 +44,11 @@ _SOURCE_IDENTITIES = {
 class Task(TypedDict):
     state: str
     attempt: int
+    workload: NotRequired[str]
+    ordinal: NotRequired[int]
+    revision: NotRequired[int]
+    size_bytes: NotRequired[int | None]
+    digest: NotRequired[str | None]
 
 
 class Point(TypedDict):
@@ -479,9 +490,9 @@ def _scope(provenance: Provenance) -> tuple[str | None, str, str]:
     )
 
 
-def _verify_scope(evidence: Evidence, reference: Path | None) -> None:
+def _verify_scope(evidence: Evidence, reference: Path | None) -> Provenance | None:
     if "provenance" not in evidence and reference is None:
-        return
+        return None
     provenance = _read_provenance(evidence.get("provenance"))
     deployment, profile, observer = _scope(provenance)
     _equal((profile, observer), (evidence.get("mode"), evidence["clock_scope"]))
@@ -496,12 +507,84 @@ def _verify_scope(evidence: Evidence, reference: Path | None) -> None:
             raise ValueError(
                 "Evidence scope does not match the supplied diagnostics reference"
             )
+    return provenance
+
+
+def _verify_result_file(path: Path, size: int, digest: str) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError("Saved result must be a regular file")
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("Saved result must be a regular file")
+            if info.st_size != size:
+                raise ValueError("Saved result size does not match the exported task")
+            data = stream.read(size + 1)
+    except OSError as error:
+        raise ValueError("Saved result file could not be read") from error
+    if len(data) != size:
+        raise ValueError("Saved result size does not match the exported task")
+    if sha256(data).hexdigest() != digest:
+        raise ValueError("Saved result SHA-256 does not match the exported task")
+
+
+def _verify_saved_result(
+    evidence: Evidence, provenance: Provenance | None, selection: list[str]
+) -> dict[str, object]:
+    if provenance is None or provenance["deployment_id"] is None:
+        raise ValueError("Saved result verification requires deployment-bound evidence")
+    if type(evidence["version"]) is not int:
+        raise ValueError("Invalid evidence version for saved result verification")
+    workload, ordinal_text, filename = selection
+    workload = UUID(workload).hex
+    ordinal = int(ordinal_text)
+    if not 0 <= ordinal < 1000:
+        raise ValueError("Result ordinal must be between 0 and 999")
+    workload_rows = [row for row in evidence["rows"] if row.get("workload") == workload]
+    if any(type(row.get("ordinal")) is not int for row in workload_rows):
+        raise ValueError("Invalid task ordinal in the exported workload")
+    matches = [row for row in workload_rows if row.get("ordinal") == ordinal]
+    if len(matches) != 1:
+        raise ValueError("Expected exactly one exported row for the requested task")
+    row = matches[0]
+    if row["state"] != "succeeded":
+        raise ValueError("The requested task did not succeed in the export")
+    revision = row.get("revision")
+    if type(revision) is not int or not 1 <= revision <= 2**53 - 1:
+        raise ValueError("Invalid revision in the exported result row")
+    size = row.get("size_bytes")
+    if type(size) is not int or not 1 <= size <= _MAX_RESULT_BYTES:
+        raise ValueError("Invalid byte size in the exported result row")
+    digest = row.get("digest")
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise ValueError("Invalid SHA-256 in the exported result row")
+    _verify_result_file(Path(filename), size, digest)
+    return {
+        "scope": "historical",
+        "saved_bytes_match": True,
+        "deployment_id": provenance["deployment_id"],
+        "profile": provenance["profile"],
+        "observer_scope": provenance["observer_scope"],
+        "workload": workload,
+        "ordinal": ordinal,
+        "revision": revision,
+        "size_bytes": size,
+        "digest": digest,
+    }
 
 
 def main() -> None:
     """Print a reproducible verification result for one evidence export."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evidence", type=Path)
+    parser.add_argument(
+        "--result",
+        nargs=3,
+        metavar=("WORKLOAD", "ORDINAL", "FILE"),
+        help="check a saved result against the selected successful task row",
+    )
     parser.add_argument(
         "--reference", type=Path, help="compare identity with saved diagnostics"
     )
@@ -548,7 +631,7 @@ def main() -> None:
         if not isinstance(parsed, dict):
             raise TypeError("Evidence must be a JSON object")
         raw = cast("Evidence", parsed)
-        _verify_scope(raw, args.reference)
+        provenance = _verify_scope(raw, args.reference)
         result = recompute(raw)
         topology = verify_topology(raw, args.topology_snapshot)
         recovery = verify_recovery(raw, args.recovery_reference, args.previous_recovery)
@@ -576,6 +659,11 @@ def main() -> None:
             result["cassandra_verification"] = cassandra
         if performance is not None:
             result["matched_performance_verification"] = performance
+        selection = cast("list[str] | None", args.result)
+        if selection is not None:
+            result["result_verification"] = _verify_saved_result(
+                raw, provenance, selection
+            )
     except (KeyError, OSError, TypeError, ValueError) as error:
         parser.error(str(error))
     sys.stdout.write(json.dumps(result, indent=2) + "\n")

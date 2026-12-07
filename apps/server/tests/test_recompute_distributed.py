@@ -2,12 +2,17 @@
 """Exercise the offline verifier independently of the observation producer."""
 
 import json
+from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 from scripts.recompute_distributed import main
+
+_WORKLOAD = "d" * 32
+_RESULT_BYTES = b"synthetic committed result"
+_RESULT_DIGEST = sha256(_RESULT_BYTES).hexdigest()
 
 
 def _source(
@@ -99,12 +104,28 @@ def evidence() -> dict[str, object]:
 
 
 def _run(
-    evidence: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    evidence: dict[str, object],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *arguments: str,
 ) -> None:
     path = tmp_path / "export.json"
     path.write_text(json.dumps(evidence), encoding="utf-8")
-    monkeypatch.setattr("sys.argv", ["recompute_distributed.py", str(path)])
+    monkeypatch.setattr("sys.argv", ["recompute_distributed.py", str(path), *arguments])
     main()
+
+
+def _unbind_deployment(provenance: dict[str, object]) -> None:
+    provenance["deployment_id"] = None
+    sources = cast("dict[str, dict[str, object]]", provenance["sources"])
+    for name in ("ledger", "workers", "broker"):
+        sources[name].update(
+            status="unavailable",
+            freshness="unknown",
+            coverage=None,
+            observed_at_unix_seconds=None,
+            reason="deployment_identity_unavailable",
+        )
 
 
 @pytest.mark.parametrize(
@@ -174,15 +195,7 @@ def test_consistent_provenance_and_legacy_exports_are_accepted(
         for name in ("ledger", "workers", "broker"):
             sources[name]["freshness"] = "stale"
     elif case == "unbound":
-        provenance["deployment_id"] = None
-        for name in ("ledger", "workers", "broker"):
-            sources[name].update(
-                status="unavailable",
-                freshness="unknown",
-                coverage=None,
-                observed_at_unix_seconds=None,
-                reason="deployment_identity_unavailable",
-            )
+        _unbind_deployment(provenance)
     elif case == "indeterminate":
         evidence.update(
             ledger_status="indeterminate",
@@ -209,7 +222,11 @@ def test_consistent_provenance_and_legacy_exports_are_accepted(
     elif case == "legacy":
         del evidence["provenance"]
     _run(evidence, tmp_path, monkeypatch)
-    assert '"verified": true' in capsys.readouterr().out
+    assert json.loads(capsys.readouterr().out) == {
+        "task_rows": 0,
+        "output_rates_per_second": [],
+        "verified": True,
+    }
 
 
 def test_cli_separates_d5_from_uncorroborated_topology(
@@ -254,3 +271,257 @@ def test_cli_separates_d5_from_uncorroborated_topology(
     assert '"d5_measurements_verified": true' in output
     assert '"operator_snapshot": "reference_required"' in output
     assert '"verified":' not in output
+
+
+@pytest.fixture
+def result_row(evidence: dict[str, object]) -> dict[str, object]:
+    row: dict[str, object] = {
+        "workload": _WORKLOAD,
+        "ordinal": 0,
+        "revision": 2,
+        "attempt": 1,
+        "state": "succeeded",
+        "size_bytes": len(_RESULT_BYTES),
+        "digest": _RESULT_DIGEST,
+    }
+    evidence.update(rows=[row], states={"succeeded": 1}, attempts=1, retries=0)
+    return row
+
+
+@pytest.mark.parametrize("profile", ["batch", "stream"])
+def test_cli_verifies_saved_result_with_diagnostics_reference(
+    evidence: dict[str, object],
+    result_row: dict[str, object],
+    profile: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    provenance = cast("dict[str, object]", evidence["provenance"])
+    if profile == "batch":
+        provenance["profile"] = "batch"
+        evidence.update(
+            mode="batch",
+            ledger_coverage="bounded_roster",
+            broker_status="unavailable",
+            broker=None,
+            logical_backlog=None,
+        )
+        sources = cast("dict[str, dict[str, object]]", provenance["sources"])
+        sources["ledger"]["coverage"] = "bounded_roster"
+        sources["broker"] = _source(
+            "runtime", "jetstream_consumer_and_stream", reason="observation_missing"
+        )
+        sources["logical_backlog"] = _source(
+            "historical", "paused_backlog_audit", reason="observation_missing"
+        )
+    saved = tmp_path / "operator-renamed.png"
+    saved.write_bytes(_RESULT_BYTES)
+    reference = tmp_path / "diagnostics.json"
+    reference.write_text(json.dumps(provenance), encoding="utf-8")
+
+    _run(evidence, tmp_path, monkeypatch, "--reference", str(reference))
+    baseline = json.loads(capsys.readouterr().out)
+    _run(
+        evidence,
+        tmp_path,
+        monkeypatch,
+        "--reference",
+        str(reference),
+        "--result",
+        _WORKLOAD,
+        "0",
+        str(saved),
+    )
+    output = json.loads(capsys.readouterr().out)
+    assert output.pop("result_verification") == {
+        "scope": "historical",
+        "saved_bytes_match": True,
+        "deployment_id": "b" * 32,
+        "profile": profile,
+        "observer_scope": "a" * 32,
+        "workload": result_row["workload"],
+        "ordinal": 0,
+        "revision": 2,
+        "size_bytes": len(_RESULT_BYTES),
+        "digest": _RESULT_DIGEST,
+    }
+    assert (
+        output
+        == baseline
+        == {
+            "task_rows": 1,
+            "output_rates_per_second": [],
+            "verified": True,
+        }
+    )
+    assert saved.read_bytes() == _RESULT_BYTES
+
+    reference.write_text(json.dumps({**provenance, "deployment_id": "f" * 32}))
+    with pytest.raises(SystemExit) as rejected:
+        _run(
+            evidence,
+            tmp_path,
+            monkeypatch,
+            "--result",
+            _WORKLOAD,
+            "0",
+            str(saved),
+            "--reference",
+            str(reference),
+        )
+    assert rejected.value.code == 2
+    error = capsys.readouterr()
+    assert not error.out
+    assert "does not match the supplied diagnostics reference" in error.err
+
+
+def test_cli_selects_by_task_identity_when_two_tasks_have_identical_bytes(
+    evidence: dict[str, object],
+    result_row: dict[str, object],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    other = "e" * 32
+    other_row: dict[str, object] = {**result_row, "workload": other, "revision": 3}
+    evidence.update(
+        rows=[result_row, other_row],
+        states={"succeeded": 2},
+        attempts=2,
+    )
+    saved = tmp_path / f"{_WORKLOAD}-0.png"
+    saved.write_bytes(_RESULT_BYTES)
+    _run(evidence, tmp_path, monkeypatch, "--result", other, "0", str(saved))
+    verification = json.loads(capsys.readouterr().out)["result_verification"]
+    assert verification["workload"] == other
+    assert verification["revision"] == 3
+    assert verification["saved_bytes_match"] is True
+
+
+@pytest.mark.parametrize(
+    ("change", "requested_ordinal", "message"),
+    [
+        ({"workload": "e" * 32}, "0", "exactly one exported row"),
+        ({}, "1", "exactly one exported row"),
+        ({}, "1000", "ordinal must be between"),
+        ({"ordinal": False}, "0", "Invalid task ordinal"),
+        ({"ordinal": "0"}, "0", "Invalid task ordinal"),
+        ({"revision": False}, "0", "Invalid revision"),
+        ({"state": "failed"}, "0", "did not succeed"),
+        ({"size_bytes": True}, "0", "Invalid byte size"),
+        ({"size_bytes": 0}, "0", "Invalid byte size"),
+        ({"size_bytes": 32 * 1024 * 1024 + 1}, "0", "Invalid byte size"),
+        ({"digest": None}, "0", "Invalid SHA-256"),
+        ({"digest": "g" * 64}, "0", "Invalid SHA-256"),
+    ],
+)
+def test_cli_rejects_unusable_exported_result_row(
+    evidence: dict[str, object],
+    result_row: dict[str, object],
+    change: dict[str, object],
+    requested_ordinal: str,
+    message: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    result_row.update(change)
+    evidence["states"] = {cast("str", result_row["state"]): 1}
+    saved = tmp_path / "saved.png"
+    saved.write_bytes(_RESULT_BYTES)
+    with pytest.raises(SystemExit) as rejected:
+        _run(
+            evidence,
+            tmp_path,
+            monkeypatch,
+            "--result",
+            _WORKLOAD,
+            requested_ordinal,
+            str(saved),
+        )
+    assert rejected.value.code == 2
+    error = capsys.readouterr()
+    assert not error.out
+    assert message in error.err
+
+
+@pytest.mark.parametrize("state", ["succeeded", "failed"])
+def test_cli_refuses_duplicate_rows_for_selected_task(
+    evidence: dict[str, object],
+    result_row: dict[str, object],
+    state: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    duplicate: dict[str, object] = {**result_row, "state": state}
+    evidence.update(
+        rows=[result_row, duplicate],
+        states={"succeeded": 2} if state == "succeeded" else {"succeeded": 1, state: 1},
+        attempts=2,
+    )
+    saved = tmp_path / "saved.png"
+    saved.write_bytes(_RESULT_BYTES)
+    with pytest.raises(SystemExit) as rejected:
+        _run(evidence, tmp_path, monkeypatch, "--result", _WORKLOAD, "0", str(saved))
+    assert rejected.value.code == 2
+    assert "exactly one exported row" in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("result_row")
+@pytest.mark.parametrize("binding", ["missing", "unbound"])
+def test_cli_requires_deployment_provenance_for_saved_result(
+    evidence: dict[str, object],
+    binding: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    if binding == "missing":
+        del evidence["provenance"]
+    else:
+        _unbind_deployment(cast("dict[str, object]", evidence["provenance"]))
+    saved = tmp_path / "saved.png"
+    saved.write_bytes(_RESULT_BYTES)
+    with pytest.raises(SystemExit) as rejected:
+        _run(evidence, tmp_path, monkeypatch, "--result", _WORKLOAD, "0", str(saved))
+    assert rejected.value.code == 2
+    assert "requires deployment-bound evidence" in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("result_row")
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("missing", "could not be read"),
+        ("directory", "must be a regular file"),
+        ("modified", "SHA-256 does not match"),
+        ("short", "size does not match"),
+        ("long", "size does not match"),
+    ],
+)
+def test_cli_refuses_unusable_saved_result_file(
+    evidence: dict[str, object],
+    case: str,
+    message: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    saved = tmp_path / "private-result.png"
+    if case == "directory":
+        saved.mkdir()
+    elif case == "modified":
+        saved.write_bytes(b"!" + _RESULT_BYTES[1:])
+    elif case == "short":
+        saved.write_bytes(_RESULT_BYTES[:-1])
+    elif case == "long":
+        saved.write_bytes(_RESULT_BYTES + b"!")
+    with pytest.raises(SystemExit) as rejected:
+        _run(evidence, tmp_path, monkeypatch, "--result", _WORKLOAD, "0", str(saved))
+    assert rejected.value.code == 2
+    error = capsys.readouterr()
+    assert not error.out
+    assert message in error.err
+    assert saved.name not in error.err

@@ -104,3 +104,91 @@ The verifier checks that source metadata agrees with the deployment binding
 and the corresponding D5 fields, including ledger freshness, worker sample
 presence, broker availability and the historical audit timestamp. This check
 also runs without a diagnostics reference.
+
+## Verify a saved result offline
+
+1. Use **Export evidence** in **Observed task outcomes** on the authenticated
+   dashboard. Save the JSON as `export.json` in a private directory outside the
+   checkout. If you separately capture an authenticated `/api/distributed/v1/diagnostics`
+   response, keep it as `diagnostics.json` in the same directory.
+2. In `export.json`, record `provenance.deployment_id`, `provenance.profile`, and
+   `provenance.observer_scope`. Find the successful row under `rows` and record
+   its `workload`, `ordinal`, and `revision`. The verifier takes the workload
+   and ordinal explicitly. A diagnostics reference must agree with the export's
+   deployment, profile, and observer scope.
+3. For that task, use **Verify and download**. Save the PNG alongside the JSON.
+   The dashboard suggests `<workload>-<ordinal>.png`. If the deployed service
+   or observer changed during capture, export again and reselect the row before
+   associating a result with it.
+
+Run these commands from the checkout. Replace the example directory, workload,
+and ordinal with the values you saved. Use the diagnostics command when you
+have the separately captured response.
+
+### Windows PowerShell
+
+```powershell
+$evidence = 'C:\path\to\private-evidence'
+$workload = '0123456789abcdef0123456789abcdef'
+$ordinal = '0'
+python -S scripts/recompute_distributed.py "$evidence\export.json"
+python -S scripts/recompute_distributed.py "$evidence\export.json" --reference "$evidence\diagnostics.json"
+python -S scripts/recompute_distributed.py "$evidence\export.json" --result $workload $ordinal "$evidence\$workload-$ordinal.png"
+```
+
+### Linux
+
+```sh
+evidence='/path/to/private-evidence'
+workload='0123456789abcdef0123456789abcdef'
+ordinal='0'
+python -S scripts/recompute_distributed.py "$evidence/export.json"
+python -S scripts/recompute_distributed.py "$evidence/export.json" --reference "$evidence/diagnostics.json"
+python -S scripts/recompute_distributed.py "$evidence/export.json" --result "$workload" "$ordinal" "$evidence/$workload-$ordinal.png"
+```
+
+You can combine `--result` with reference options. Use `--recovery-reference`
+for [separately saved serial reads and RPC observations](distributed-recovery.md#verify-a-retained-experiment).
+For stream captures, use `--stream-reference` for [independent broker, ingress,
+and terminal observations](jetstream-diagnostics.md#audit-and-independent-replay-of-the-evidence).
+The verifier reports the scope of each reference check. Transport counters do
+not establish a task outcome. Stream task coverage is partial, and a paused
+audit applies to its recorded watermark. A stale observation retains its
+original sample time. A missing row leaves the result unverified for that
+capture and does not establish that the task failed.
+
+`result_verification.saved_bytes_match` means the local file has the `size_bytes`
+and SHA-256 `digest` recorded by the selected successful row. The output also
+identifies the deployment, profile, observer scope, workload, ordinal, and
+revision. Two tasks with identical result bytes can both match. Keep the
+capture and the task selection together. The optional check requires bound
+deployment provenance and a readable regular file. The original JSON-only
+verification continues to accept supported older captures without provenance.
+
+### Check decoded pixels separately
+
+Use an independently produced expected image for that task and transform.
+With Pillow available, compare the decoded mode, dimensions, and pixel bytes.
+Save the following example as a temporary script, replace the two paths, and
+run it with the project's locked Python environment using
+`uv run --locked --project apps/server python <script-path>`.
+
+```python
+from PIL import Image
+
+with Image.open("expected.png") as expected, Image.open("saved.png") as saved:
+    if (expected.mode, expected.size, expected.tobytes()) != (
+        saved.mode,
+        saved.size,
+        saved.tobytes(),
+    ):
+        raise SystemExit("Decoded pixels differ")
+print("Decoded pixels match")
+```
+
+Keep captures, PNGs, and independent references private. Before transferring
+them, record their expected SHA-256 values separately in a trusted location.
+Share sanitized evidence only, with credentials, raw broker payloads, and
+privileged captures kept separately under operator control. The offline
+checks describe saved observations and bytes and provide no workload import
+or recovery operation.
