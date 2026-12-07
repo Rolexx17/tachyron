@@ -26,6 +26,26 @@ def local_permissions(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(config, method, Mock())
 
 
+@pytest.fixture
+def simulated_receipt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Use real receipt persistence with a synthetic Docker observation."""
+    monkeypatch.setattr(
+        launch.ownership, "receipt_path", Mock(return_value=tmp_path / "ownership.json")
+    )
+    monkeypatch.setattr(
+        launch.ownership, "selection_key", Mock(return_value="selection")
+    )
+    monkeypatch.setattr(
+        launch.ownership,
+        "observe",
+        Mock(
+            return_value=launch.ownership.Observation(
+                "resources", "running", True, frozenset()
+            )
+        ),
+    )
+
+
 @pytest.mark.parametrize(
     "argv",
     [
@@ -67,6 +87,7 @@ def test_standalone_needs_no_private_bundle(monkeypatch: pytest.MonkeyPatch) -> 
 def test_preflight_shares_interpolation_with_start(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    simulated_receipt: None,
 ) -> None:
     private, inputs = tmp_path / "private", tmp_path / "inputs"
     private.mkdir()
@@ -227,10 +248,12 @@ def test_launcher_lock_is_exclusive_and_released_on_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(launch, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(
+        launch.ownership, "receipt_directory", Mock(return_value=tmp_path)
+    )
     with (
         launch.startup_lock(),
-        pytest.raises(preflight.PreflightError, match="Another startup"),
+        pytest.raises(preflight.PreflightError, match="Another launcher operation"),
         launch.startup_lock(),
     ):
         pytest.fail("acquired a competing startup lock")
@@ -308,6 +331,7 @@ def test_batch_prepare_refuses_bundle_inside_dataset(
 def test_batch_start_checks_effective_dataset_against_existing_bundle(
     tmp_path: Path,
     local_permissions: None,
+    simulated_receipt: None,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     bind_source: str,

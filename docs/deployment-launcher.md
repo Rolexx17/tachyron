@@ -1,7 +1,7 @@
-# Start a fresh Compose deployment
+# Start and manage a local Compose deployment
 
 The launcher prepares private configuration and starts a fresh local Tachyron
-project. Run it from the checkout with the supported local Docker context
+project, and can stop or resume projects it owns. Run it from the checkout with the supported local Docker context
 selected. Use the [deployment preflight guide](deployment-preflight.md) for
 platform requirements, resource limits, and an independent read-only check.
 
@@ -110,7 +110,135 @@ startup, inspect the exact Compose project's containers and service logs.
 Timeouts and interrupts can leave partial resources. Keep them for inspection
 and use the appropriate operator recovery command. If Docker reports exhausted
 network address pools, review the daemon's network capacity with its operator.
-An empty launcher lock can remain after a forced process exit. Check for an
-active launcher before clearing the stale lock in your temporary directory.
-Avoid concurrent manual Compose operations on the selected project. The launcher
-lock coordinates launcher invocations under the current user.
+An empty `operation.lock` directory can remain in the ownership directory
+after a forced process exit. Check for an active launcher and inspect the
+affected project before clearing a stale lock. Avoid concurrent manual Compose
+operations on the selected project.
+
+## Inspect, stop, resume, and restart
+
+For the default standalone project, run:
+
+```sh
+python -m scripts.compose_launch status
+python -m scripts.compose_launch stop
+python -m scripts.compose_launch resume
+python -m scripts.compose_launch restart
+```
+
+For a managed batch project, reuse the private directory and overlay selection
+used at startup:
+
+```powershell
+$private = 'C:/private/tachyron/batch-a'
+$selection = @('--mode', 'batch', '--project', 'batch-a', '--config-dir', $private, '--topology')
+uv run --locked --project apps/server --extra dev python -m scripts.compose_launch status @selection
+uv run --locked --project apps/server --extra dev python -m scripts.compose_launch stop @selection
+uv run --locked --project apps/server --extra dev python -m scripts.compose_launch resume @selection
+uv run --locked --project apps/server --extra dev python -m scripts.compose_launch restart @selection
+```
+
+For stream, set the selection to the original stream project, private directory
+and topology flag. For a customized standalone project, repeat its original
+`--project` and `--env-file` flags. Use the same local engine and checkout.
+
+| Command   | Effect                                                                                      |
+| --------- | ------------------------------------------------------------------------------------------- |
+| `status`  | Inspect retained resources and process state. Label-only observations carry no ownership.   |
+| `stop`    | Stop the existing services in Compose dependency order with their configured grace periods. |
+| `resume`  | Start existing stopped or partially running services, then verify health and access.        |
+| `restart` | Check resume prerequisites, stop gracefully, then resume the same services.                 |
+
+The launcher saves a pending receipt under `~/.tachyron-deployments/` before
+fresh startup. It completes the receipt after observing the expected resource
+set. The owner-only directory contains digests of the engine, checkout,
+Compose selection, configuration and retained container, network and volume
+identities. Keep it with the deployment's records. Corrected or replaced
+resources require operator review. The directory holds no private material in
+plaintext. It is a local ownership record and provides no protection against
+another Docker administrator or a direct Compose command racing the launcher.
+
+Use `status --mode batch --project batch-a` for label-scoped counts when the
+bundle is unavailable. Projects started by older launchers or direct Compose
+commands remain inspectable. A missing or incomplete receipt, mismatched
+configuration, missing services or a replaced resource blocks launcher
+transitions. Preserve the receipt and Docker resources for investigation.
+Before changing process state, the launcher checks actual named-volume mounts
+across running and stopped containers. An unexpected attachment or an
+incomplete inspection blocks the transition.
+When an owned stop or resume is interrupted, run `status` before repeating the
+desired command. For a failed initial startup without a completed receipt,
+review the scoped resources with the engine operator before any manual action.
+
+Stop retains containers, networks, named volumes, and private credentials.
+It uses the service shutdown behavior. The dashboard batch shutdown releases
+the workload owner and leaves nonterminal work eligible for explicit recovery.
+The dashboard's batch cancel action writes a cancellation intent. Stream
+deployment stop releases its consumer and preserves unacknowledged work for
+broker redelivery. Dashboard pause applies to the consumer while its deployment
+keeps running. Standalone shutdown drains or cancels its local API jobs.
+An exited container establishes process state. Use application records to
+verify clean shutdown and reconcile data before taking a backup.
+
+Resume and restart launch processes. For batch recovery, explicitly select
+start or resume in the Distributed dashboard and check the original batch
+identity, Cassandra ledger and committed results. For stream, explicitly start
+the consumer and reconcile the broker sequence, retained receipts and verified
+result bytes. Startup probes show process health and authenticated access.
+Dependency availability, worker participation and committed outcomes require
+their own checks.
+
+Resume uses Compose's existing-container start operation. The launcher checks
+the recorded resource identities and service readiness for up to 420 seconds
+after Compose returns. A failed service or changed resource stops that check.
+The stream initializer is ready when it has exited successfully.
+
+Expired or invalid TLS prevents resume and restart. Stop can still work if the
+original configuration bytes and resource identities match the receipt.
+Preserve volumes and the original private bundle. Safe renewal requires
+coordinated replacement of the service certificates, matching keys and worker
+pins, followed by authenticated verification and a reviewed ownership
+transition.
+
+### Docker network capacity
+
+Stopped containers and named networks remain attached to the project and can
+retain subnets. Compose labels help inventory resources but cannot establish
+that a network or volume is safe to remove. The launcher retains these
+resources and uses the recorded container and network identities for resume.
+Removing the containers would discard part of that ownership evidence. Docker
+named volumes have no immutable ID exposed by volume inspection.
+If the default pools are exhausted, inspect the selected engine's network
+inventory and coordinate capacity with the engine operator. For a fresh
+deployment use a separate supported engine with free default pools and a free
+loopback dashboard port. Keep retained projects intact until their owner
+reviews their data retention and recovery needs.
+
+With the intended local context selected, inspect the bridge allocations and
+the project's containers before drawing conclusions from an empty network:
+
+```sh
+docker network ls --filter driver=bridge
+docker network inspect NETWORK_NAME --format '{{json .IPAM.Config}}'
+docker ps --all --filter label=com.docker.compose.project=PROJECT_NAME
+```
+
+### Backup consistency boundary
+
+Capture a quiesced deployment as one consistency set. Stop writers, record the
+exact Compose selection, and verify that the authoritative stores and output
+files agree before copying. Keep private settings and credentials under
+separate access control. Avoid concurrent ownership of the original and a copy.
+
+| Deployment | Required consistency set                                                                                        |
+| ---------- | --------------------------------------------------------------------------------------------------------------- |
+| Standalone | The `state` volume with SQLite catalogs and history, dataset and output files, and retained execution receipts. |
+| Batch      | Original batch UUID, sealed dataset/manifest, coordinator state and result blobs, and Cassandra replica data.   |
+| Stream     | JetStream state and durable consumer, Cassandra ledger, coordinator result blobs, and producer outbox receipts. |
+
+Include the original project configuration and any retained dashboard data in
+each set. Batch checkpoints must reconcile the committed roster with result
+bytes. Stream checkpoints must reconcile broker sequences and acknowledgements
+with the ledger, results, and any indeterminate publish receipts. Observation
+and topology samples provide context for diagnosis. They do not establish
+backup consistency.
