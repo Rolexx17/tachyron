@@ -446,6 +446,73 @@ METHOD_V6: dict[str, object] = {
 }
 
 
+def _valid_split(trial: Trial) -> bool:
+    """Require a first output strictly inside a finite, positive trial duration.
+
+    Args:
+        trial: One measured calibration trial.
+    """
+    first = trial.first_acknowledgement_seconds
+    return (
+        first is not None
+        and finite(first, 0.000001)
+        and finite(trial.seconds, 0.000001)
+        and first < trial.seconds
+    )
+
+
+def _stable(values: list[float], policy: CalibrationPolicy) -> bool:
+    """Apply the unchanged repetition count and 25% observed-range rule.
+
+    Args:
+        values: Positive durations for one worker count and sample size.
+        policy: Calibration settings and resource budget for this selection.
+    """
+    return (
+        len(values) == policy.repetitions
+        and (max(values) - min(values)) / median(values) <= 0.25
+    )
+
+
+def _startup_split(
+    workers: int, trials: tuple[Trial, ...], policy: CalibrationPolicy
+) -> tuple[list[float], list[float], list[float]] | None:
+    """Split complete trials into startup and post-first-output intervals.
+
+    Args:
+        workers: Requested process count.
+        trials: Measured calibration trials in execution order.
+        policy: Calibration settings and resource budget for this selection.
+
+    Returns:
+        Startup seconds plus the small and large post-first-output intervals, or
+        None when repetitions are incomplete or any split is invalid.
+    """
+    sizes = (policy.sample_files // 2, policy.sample_files)
+    measured = [
+        trial
+        for trial in trials
+        if trial.workers == workers and trial.sample_count in sizes
+    ]
+    complete = all(
+        {trial.repetition for trial in measured if trial.sample_count == size}
+        == set(range(policy.repetitions))
+        for size in sizes
+    )
+    if not complete or not all(_valid_split(trial) for trial in measured):
+        return None
+    startups = [trial.first_acknowledgement_seconds or 0.0 for trial in measured]
+    small, large = (
+        [
+            trial.seconds - (trial.first_acknowledgement_seconds or 0.0)
+            for trial in measured
+            if trial.sample_count == size
+        ]
+        for size in sizes
+    )
+    return startups, small, large
+
+
 def estimate_startup_isolated(
     workers: int, trials: tuple[Trial, ...], count: int, policy: CalibrationPolicy
 ) -> Estimate | None:
@@ -466,37 +533,11 @@ def estimate_startup_isolated(
     Returns:
         The matching result, or None when evidence is unavailable.
     """
-    sizes = (policy.sample_files // 2, policy.sample_files)
-    measured = [
-        trial
-        for trial in trials
-        if trial.workers == workers and trial.sample_count in sizes
-    ]
-    if any(
-        {trial.repetition for trial in measured if trial.sample_count == size}
-        != set(range(policy.repetitions))
-        for size in sizes
-    ):
+    split = _startup_split(workers, trials, policy)
+    if split is None or not all(_stable(values, policy) for values in split[1:]):
         return None
-    startups: list[float] = []
-    groups: list[list[float]] = [[], []]
-    for trial in measured:
-        first = trial.first_acknowledgement_seconds
-        if (
-            first is None
-            or not finite(first, 0.000001)
-            or not finite(trial.seconds, 0.000001)
-            or first >= trial.seconds
-        ):
-            return None
-        startups.append(first)
-        groups[sizes.index(trial.sample_count)].append(trial.seconds - first)
-    for values in groups:
-        if len(values) != policy.repetitions:
-            return None
-        if (max(values) - min(values)) / median(values) > 0.25:
-            return None
-    small, large = groups
+    startups, small, large = split
+    sizes = (policy.sample_files // 2, policy.sample_files)
     distance = sizes[1] - sizes[0]
     slope = (median(large) - median(small)) / distance
     lower = (min(large) - max(small)) / distance
