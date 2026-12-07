@@ -30,9 +30,9 @@ from tachyron.execution.calibration import (
     CalibrationPolicy,
     Selection,
     Trial,
+    _estimate,
     candidate_schedule,
-    estimate_with_startup_fallback,
-    select_startup_isolated_workers,
+    select_supported_workers,
     trial_image_budget,
 )
 from tachyron.execution.live import LiveTelemetry, TrialScope
@@ -407,13 +407,10 @@ def _progressive_trials(
         costs.append(perf_counter() - start)
         if (
             worker == policy.fallback_workers
-            and estimate_with_startup_fallback(
-                worker, trials, len(manifest.entries), policy
-            )
-            is None
+            and _estimate(worker, trials, len(manifest.entries), policy) is None
         ):
             return trials, "baseline_evidence_inadequate", None
-        comparison = select_startup_isolated_workers(
+        comparison = select_supported_workers(
             trials,
             len(manifest.entries),
             resources.candidates,
@@ -553,7 +550,7 @@ def _calibrate(
             "INCONCLUSIVE", policy.fallback_workers, reason or "cancelled"
         )
     else:
-        selection = select_startup_isolated_workers(
+        selection = select_supported_workers(
             trials,
             len(manifest.entries),
             resources.candidates,

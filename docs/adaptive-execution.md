@@ -226,35 +226,20 @@ enforce a hard OS quota; resources can change after observation.
 
 ## Selection objective and uncertainty
 
-Each trial records its total duration and, since v6, the seconds until its first
-durably committed acknowledgement. Durations include setup, provenance, pool
-lifecycle, image I/O, acknowledgements, final operational receipts and the
-resource sampler. The interval before the first acknowledgement holds pool
-startup, scheduling and the first image: a cost paid once per run.
+For each candidate, fit `T(n) = startup + per_image * n` using the medians of its
+half/full sample durations. Durations include setup, provenance, pool lifecycle,
+image I/O, acknowledgements, final operational receipts and the resource sampler.
+The startup term is included once in projected full execution.
 
-For each candidate, v6 first applies the v2–v5 fit: `T(n) = startup + per_image * n`
-using the medians of its half/full total durations, with a within-size observed
-range of at most 25% of the median. Min/max repetitions produce conservative
-observed-range slope and projected-time bounds.
+v6 also records each trial's seconds until its first durably committed
+acknowledgement, as evidence for evaluating future methods. Selection ignores it.
+That interval is not a fixed startup cost: it can include work that grows with the
+batch, so treating it as constant can project a slower configuration as faster.
 
-Only when that fit fails does v6 fit `after_first(n) = c + per_image * n` to the
-intervals after the first acknowledgement, under the same 25% range rule and
-min/max slope bounds. The projected full run is the median pre-first-output
-interval plus the projected interval after it. The lower and upper bounds add the
-smallest and largest observed pre-first-output interval exactly once, so startup
-variability widens each bound instead of vetoing the per-image fit. The total fit
-comes first because with many workers, later worker startups follow the first
-acknowledgement: the interval after it can then vary more, relative to its shorter
-median, than the total does. Either fit requires complete repetitions, positive
-incremental slope and a nonnegative startup term, and every completed v6 trial
-must record a valid first-output time. These bounds are **not statistical
-confidence intervals**.
-
-Versions 2–5 use only the total-duration fit. A full-workload validation on 996
-progressive JPEGs measured about 3.2× faster execution with four workers. Its v5
-calibration still abstained: four-worker spread reached 54% at 27 images and 42% at 54 images.
-Most of the small-batch spread accrued before the first committed acknowledgement.
-v6 accepts every fit that v5 accepts and produces the same estimates for it.
+Require complete repetitions, positive incremental slope and a nonnegative startup
+term. A within-size observed range greater than 25% of the median invalidates that
+candidate's model. Min/max repetitions produce conservative observed-range slope
+and projected-time bounds. These bounds are **not statistical confidence intervals**.
 Truncated/unavailable monitoring invalidates a complete configuration. Incomplete
 configurations cannot provide estimates; a valid completed fallback and alternative
 can still support a remaining-execution choice after a budget stop.
@@ -339,12 +324,11 @@ worker readiness, assignment or task-start events.
 
 ## Compatibility and telemetry
 
-The producer writes `adaptive-calibration-v6`. It keeps the v5 profiling, sample
-sizes, schedule, budgets and 10% gain rule, adds `first_acknowledgement_seconds`
-to each trial and uses the startup-isolated model above. Inspection reads
-`adaptive-calibration-v5` with its original trial fields and selection rule; v5
-added duplicate-aware profiling and the wider automatic sample.
-Inspection also accepts historical
+The producer writes `adaptive-calibration-v6`. It keeps the v5 profiling, sample,
+schedule, budgets and selection rules and adds `first_acknowledgement_seconds` to
+each trial. Inspection reads `adaptive-calibration-v5` with its original trial
+fields; v5 added duplicate-aware profiling and the wider automatic sample while
+keeping the same trial and selection rules. Inspection also accepts historical
 `adaptive-calibration-v2` reports using the exact original method, five-field policy
 and exhaustive selection rule. It also reads the retained `adaptive-calibration-v3`
 prototype under its original method: that prototype activated its fractional cap

@@ -2,7 +2,6 @@
 """Fail-closed inspection of adaptive policy and its linked operational evidence."""
 
 import hashlib
-from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Literal, cast
@@ -29,7 +28,6 @@ from tachyron.execution.calibration import (
     Trial,
     candidate_schedule,
     select_progressive_workers,
-    select_startup_isolated_workers,
     select_supported_workers,
     select_workers,
     trial_image_budget,
@@ -98,16 +96,12 @@ _METHODS = {
 }
 
 
-Selector = Callable[
-    [tuple[Trial, ...], int, tuple[int, ...], CalibrationPolicy, float, float],
-    Selection,
-]
-_SELECTORS: dict[str, Selector] = {
+_SELECTORS = {
     "adaptive-calibration-v2": select_workers,
     "adaptive-calibration-v3": select_progressive_workers,
     "adaptive-calibration-v4": select_supported_workers,
     "adaptive-calibration-v5": select_supported_workers,
-    ADAPTIVE_MODE: select_startup_isolated_workers,
+    ADAPTIVE_MODE: select_supported_workers,
 }
 
 
