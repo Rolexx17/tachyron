@@ -82,7 +82,9 @@ request contract or a native client.
 These checks mitigate browser-driven local writes and DNS rebinding. The custom
 header is not a secret or authentication. Loopback access by native programs and
 the local OS account remains trusted. Do not bind to a public network or treat
-this boundary as authorization for remote clients.
+this boundary as authorization for remote clients. The proposed
+[shared access security model](shared-access-security.md) defines what must
+exist before any listener accepts other clients.
 
 ## HTTP contract
 
