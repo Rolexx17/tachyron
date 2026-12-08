@@ -11,6 +11,9 @@ operations. Every distributed route also requires the configured bearer token.
 The dashboard holds it in memory until the workspace is locked or closed.
 The token authorizes control and reads for this local single-operator preview.
 The standalone API and history keep their existing schemas.
+Observations are process-scoped windows. The proposed
+[bounded retention design](distributed-telemetry-retention.md) describes durable
+history across observer restarts.
 
 | Method | Route under `/api/distributed/v1` | Purpose                                                                        |
 | ------ | --------------------------------- | ------------------------------------------------------------------------------ |
