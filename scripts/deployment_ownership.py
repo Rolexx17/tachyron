@@ -229,6 +229,28 @@ def renewal_path(receipt: Path) -> Path:
     return receipt.with_suffix(".renewal.json")
 
 
+def rotation_path(receipt: Path) -> Path:
+    """Locate a project's secret transition record."""
+    return receipt.with_suffix(".rotation.json")
+
+
+def require_no_rotation(receipt: Path) -> None:
+    """Block lifecycle operations even if the rotation record cannot be read."""
+    try:
+        rotation_path(receipt).lstat()
+    except FileNotFoundError:
+        return
+    raise PreflightError(
+        "rotation-pending",
+        "Secret rotation is pending. Use recover-secrets before other operations.",
+    )
+
+
+def require_no_transition(receipt: Path) -> None:
+    require_no_rotation(receipt)
+    require_no_renewal(receipt)
+
+
 def require_no_renewal(receipt: Path) -> None:
     """Treat even unreadable and dangling transition records as pending."""
     try:

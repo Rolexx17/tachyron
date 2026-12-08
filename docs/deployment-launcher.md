@@ -269,6 +269,58 @@ protocol addresses **process interruption** on a supported local filesystem.
 Physical power loss, filesystem corruption, and storage loss have separate,
 unqualified durability boundaries.
 
+## Rotate managed operator and broker secrets
+
+Stop the owned project before rotating credentials. Use the original mode,
+project, private directory and overlay flags for each command. Choose one action
+per rotation:
+
+```text
+uv run --locked --project apps/server --extra dev python -m scripts.compose_launch rotate-operator-token @selection
+uv run --locked --project apps/server --extra dev python -m scripts.compose_launch rotate-broker-secrets @selection
+uv run --locked --project apps/server --extra dev python -m scripts.compose_launch recover-secrets @selection
+```
+
+The first action replaces the dashboard operator token for managed batch or
+stream. Re-enter the new token after explicit resume. The second action is
+stream-only. It replaces the three NATS passwords and their authorization
+include together, keeping the account names and exact subject permissions.
+The same stopped broker starts with the new include and its existing JetStream
+volume. Existing connections terminate during the stop. The initializer,
+consumer, producer and operator tools authenticate again with the new files.
+Stop and remove disposable stream-tools containers before rotation. An attached
+foreign container or mismatched resource blocks the transition.
+
+Pause stream consumption and stop producers before routine rotation. Retain
+accepted and indeterminate outbox receipts and the original producer input.
+After explicit resume, reconcile the broker watermark, durable consumer,
+Cassandra outcomes, committed result bytes and the outbox before new admission.
+Reconcile an indeterminate receipt with its original identity and sealed bytes
+using the documented producer retry. Rotation leaves the outbox untouched.
+For a suspected disclosure, stop promptly and retain state for reconciliation.
+
+The launcher publishes a protected intent before staging. A complete replacement
+stays private until the ordinary receipt commits, even if a file replacement is
+interrupted. The pinned broker validates the staged configuration without
+network access. The broker include remains owner-only, and Linux grants the
+existing service UID only the access needed for its own mounted files.
+
+A pending rotation reports `rotation-pending`. Launcher mutations, certificate
+renewal, backup and restore refuse the project until recovery finishes.
+`recover-secrets` resumes the same authorized transition. It can restage before
+the first replacement if staging was interrupted. Once any credential has
+been replaced, recovery requires the complete verified candidate until commit.
+It never restores retired credentials. Preserve the receipt, journal and
+private directory if inspection cannot establish a safe next step.
+
+Use the same launcher version until finalization. Older launchers do not
+recognize the rotation record. Raw Compose and manual file edits bypass the
+operation lock. For an abandoned lock, use the explicit owner verification
+procedure above and remove only the verified empty lock after confirming
+that the processes have exited. The recovery protocol covers **process
+interruption** on a supported local filesystem. Physical power-loss durability
+has a separate, unqualified boundary.
+
 ## Back up and restore standalone data
 
 Use the launcher to stop the managed source deployment before creating its

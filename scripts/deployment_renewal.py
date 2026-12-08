@@ -8,6 +8,7 @@ import platform
 import re
 import ssl
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -113,7 +114,13 @@ def present(path: Path) -> bool:
     return True
 
 
-def direct(path: Path, *, directory: bool, device: int | None = None) -> None:
+def direct(
+    path: Path,
+    *,
+    directory: bool,
+    device: int | None = None,
+    error: Callable[[], PreflightError] = blocked,
+) -> None:
     info = path.lstat()
     kind = stat.S_ISDIR if directory else stat.S_ISREG
     if (
@@ -123,7 +130,7 @@ def direct(path: Path, *, directory: bool, device: int | None = None) -> None:
         or (not directory and info.st_nlink != 1)
         or (device is not None and info.st_dev != device)
     ):
-        raise blocked()
+        raise error()
 
 
 def role_files(role: Path, device: int) -> dict[str, Path]:

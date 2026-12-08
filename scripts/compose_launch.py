@@ -98,6 +98,9 @@ def parse(
             "restart",
             "renew-certificates",
             "recover-certificates",
+            "rotate-operator-token",
+            "rotate-broker-secrets",
+            "recover-secrets",
         ),
     )
     parser.add_argument(
@@ -132,10 +135,16 @@ def parse(
     args, extra = parser.parse_known_args(argv)
     distributed = args.mode != "standalone"
     renewing = args.action in {"renew-certificates", "recover-certificates"}
+    rotating = args.action in {
+        "rotate-operator-token",
+        "rotate-broker-secrets",
+        "recover-secrets",
+    }
     if (
         extra
         or args.action is None
-        or (renewing and not distributed)
+        or ((renewing or rotating) and not distributed)
+        or (args.action == "rotate-broker-secrets" and args.mode != "stream")
         or (args.compromised and not renewing)
         or (args.compromised and args.rollback)
         or (args.rollback and args.action != "recover-certificates")
@@ -396,7 +405,7 @@ def start(plan: Selection) -> None:
     """Check and start the same invocation, keeping failed resources for inspection."""
     with startup_lock():
         path = ownership.receipt_path(plan.project)
-        ownership.require_no_renewal(path)
+        ownership.require_no_transition(path)
         docker = docker_client()
         settings = interpolation(plan)
         before = fingerprint(plan, settings)
@@ -674,6 +683,13 @@ def lifecycle(action: str, plan: Selection) -> None:
         "rollback-certificates",
         "recover-compromised",
     }
+    rotating = action in {
+        "rotate-operator-token",
+        "rotate-broker-secrets",
+        "recover-secrets",
+    }
+    if not rotating:
+        ownership.require_no_rotation(path)
     if not renewing:
         ownership.require_no_renewal(path)
     docker = docker_client()
@@ -689,6 +705,11 @@ def lifecycle(action: str, plan: Selection) -> None:
                 "No completed matching launcher ownership receipt. Run status to inspect the project.",
             )
         describe_unverified(docker, plan, record)
+        return
+    if rotating:
+        from scripts.deployment_rotation import rotate  # noqa: PLC0415 -- Rotation is distributed-only.
+
+        rotate(resolve_selection(docker, plan, record), path, action)
         return
     if action in {
         "renew-certificates",
@@ -722,7 +743,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             if action == "prepare" and source is not None:
                 with startup_lock():
-                    ownership.require_no_renewal(ownership.receipt_path(plan.project))
+                    ownership.require_no_transition(
+                        ownership.receipt_path(plan.project)
+                    )
                     prepare(root, plan, source)
                 report(
                     "PASS",
@@ -730,7 +753,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "Private configuration was created for the selected project.",
                 )
                 return 0
-            ownership.require_no_renewal(ownership.receipt_path(plan.project))
+            ownership.require_no_transition(ownership.receipt_path(plan.project))
             verify_bundle(root, plan)
             report(
                 "PASS",
