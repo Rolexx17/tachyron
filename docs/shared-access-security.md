@@ -56,20 +56,20 @@ Roles are cumulative.
 | ------------- | ---------------------------------------------------------------------------------------------------- |
 | Viewer        | Read datasets visible to them, their own and shared history, metrics, live snapshots and diagnostics |
 | Operator      | Viewer, plus import datasets, start Benchmark, Manual, Adaptive and Reuse, and cancel their own work |
-| Administrator | Operator, plus read and cancel any user's work and use every distributed route                       |
+| Administrator | Operator, plus read and cancel any user's work                                                       |
 
 Minimum role per current route group:
 
-| Routes                                                           | Minimum role  | Ownership check                                                   |
-| ---------------------------------------------------------------- | ------------- | ----------------------------------------------------------------- |
-| `GET /health`                                                    | None          | No                                                                |
-| `GET /api/datasets`, `GET /api/dataset-imports/policy`           | Viewer        | Visible datasets only                                             |
-| `POST /api/dataset-imports`, `GET` and `POST …/{id}/cancel`      | Operator      | Owner or administrator                                            |
-| `POST /api/jobs`, `POST /api/operations`                         | Operator      | Dataset must be visible; Reuse source calibration must be visible |
-| `GET /api/jobs/{id}`, `…/metrics`, `GET /api/benchmarks…`        | Viewer        | Owner, shared, or administrator                                   |
-| `GET /api/operations…`, `…/diagnostics`                          | Viewer        | Owner, shared, or administrator                                   |
-| `POST /api/jobs/{id}/cancel`, `POST /api/operations/{id}/cancel` | Operator      | Owner or administrator                                            |
-| `/api/distributed/v1/*`                                          | Administrator | Deployment-wide; existing operator capability still required      |
+| Routes                                                           | Minimum role | Ownership check                                                   |
+| ---------------------------------------------------------------- | ------------ | ----------------------------------------------------------------- |
+| `GET /health`                                                    | None         | No                                                                |
+| `GET /api/datasets`, `GET /api/dataset-imports/policy`           | Viewer       | Visible datasets only                                             |
+| `POST /api/dataset-imports`, `GET` and `POST …/{id}/cancel`      | Operator     | Owner or administrator                                            |
+| `POST /api/jobs`, `POST /api/operations`                         | Operator     | Dataset must be visible; Reuse source calibration must be visible |
+| `GET /api/jobs/{id}`, `…/metrics`, `GET /api/benchmarks…`        | Viewer       | Owner, shared, or administrator                                   |
+| `GET /api/operations…`, `…/diagnostics`                          | Viewer       | Owner, shared, or administrator                                   |
+| `POST /api/jobs/{id}/cancel`, `POST /api/operations/{id}/cancel` | Operator     | Owner or administrator                                            |
+| `/api/distributed/v1/*`                                          | Not served   | Loopback only in the first shared release (see below)             |
 
 ## Data isolation
 
@@ -84,6 +84,34 @@ Minimum role per current route group:
 - Reuse accepts a source calibration only if it is visible to the requester. The
   existing compatibility checks still apply.
 - Live snapshots, history pages and exports list only visible resources.
+- Submission retries are principal-scoped. Today a benchmark
+  `Idempotency-Key` is looked up globally before the dataset is resolved, and an
+  import uses its key directly as the operation identifier. In shared mode:
+  - Benchmark keys are stored and looked up as the pair of principal and key.
+  - An import's operation identifier is derived as a UUIDv5 of the principal
+    namespace and the client key, so a replay maps to the same import for the
+    same principal only.
+  - The same key from another principal is unrelated to the first submission. It
+    starts a fresh admission and can neither return the earlier receipt nor
+    cause `409`.
+  - `409 idempotency_conflict` applies only when one principal reuses a key for
+    a different request.
+  - Local mode keeps the current key and identifier behavior, so existing
+    replays and import URLs do not change.
+
+## Distributed routes in the first shared release
+
+The shared listener does not serve `/api/distributed/v1/*`, and such requests
+return `404 not_found`. Distributed routes stay on the loopback listener with
+their current contract: exactly one `Authorization` header carrying the operator
+capability. The Prometheus scrape configuration keeps using that capability on
+loopback, as it does today.
+
+Serving distributed routes to shared users later would need two distinct
+credential channels, a user credential and the operator capability. It is out
+of scope until a reviewed design specifies both headers. That design needs tests
+that each channel is validated independently, that neither can substitute for
+the other, and that duplicate or conflicting values are refused.
 
 ## Authentication
 
@@ -96,12 +124,37 @@ Minimum role per current route group:
   12-hour absolute timeout. Tokens never enter browser storage. The existing
   header, Origin and Fetch Metadata checks stay mandatory, so the cookie is not
   enough on its own.
-- TLS is mandatory for any non-loopback listener, terminated by the service or a
-  reverse proxy on the same private network.
+- TLS is mandatory for any non-loopback listener, terminated by the service or by
+  a reverse proxy under the trust boundary below.
 - Rejected alternatives: built-in passwords (password storage, reset and lockout
   flows add risk without need) and trusting identity headers from a proxy
   (unsafe unless every path to the backend strips and re-signs them). Single
   sign-on can be added later through a reviewed proxy design.
+
+## Proxy-to-backend trust boundary
+
+Bearer tokens and session cookies must never cross a network hop in cleartext,
+and clients must not reach the backend except through the proxy. A shared
+deployment uses exactly one of these upstreams:
+
+- A Unix domain socket on the same host, in an owner-only directory shared only
+  by the proxy and the backend. The backend binds no TCP listener.
+- A container network on the same host, created as internal and attached only to
+  the proxy and the backend. The backend publishes no host port.
+- Mutually authenticated TLS from the proxy to the backend. The backend accepts
+  only the pinned proxy client certificate.
+
+In shared mode the backend refuses to start on any other listener. The proxy
+overwrites forwarding headers instead of appending to them, and the backend never
+uses forwarded values as identity. Host and Origin checks apply to the values the
+backend receives. Tests must show that:
+
+- a client connecting to the backend's address or socket directly, without the
+  proxy, is refused;
+- the backend's network attachments are exactly the proxy and the backend for
+  the container-network option;
+- the backend rejects a connection without the pinned client certificate for
+  the TLS option.
 
 ## Administrative boundaries
 
@@ -111,9 +164,10 @@ Minimum role per current route group:
   users, issues tokens or changes configuration.
 - The administrator role covers cross-user visibility, cancellation and
   distributed control only.
-- The distributed operator capability stays separate from user tokens and is
-  required in addition to the administrator role. Worker mTLS, broker credentials
-  and the metrics scrape token stay separate and are never reused.
+- The distributed operator capability stays separate from user tokens and is not
+  accepted on the shared listener. Worker mTLS and broker credentials stay
+  separate and are never reused. Prometheus scraping keeps using the operator
+  capability on loopback.
 
 ## Listener policy
 
@@ -132,8 +186,12 @@ Minimum role per current route group:
   existing sanitized `{"detail": "stable_code"}` form.
 - Token and session stores use owner-only file permissions (POSIX `0600`, or an
   owner-only ACL on Windows) inside the operator-owned data directory.
-- Revoking a user invalidates their tokens and sessions immediately. Rotating a
-  token never changes resource ownership.
+- Each session records the credential it was issued from. The server checks that
+  credential on every request. Revoking a user, or retiring or rotating a token,
+  invalidates every session issued from the affected credentials. The next
+  request with an old cookie fails with `401 authentication_required`, well
+  before the 12-hour absolute timeout. Tests must cover a cookie issued before
+  rotation. Rotation never changes resource ownership.
 
 ## Auditability
 
@@ -152,20 +210,34 @@ Audit records are separate from benchmark evidence and never alter it.
 
 ## Rejection cases
 
-| Case                                                            | Response                                                      |
-| --------------------------------------------------------------- | ------------------------------------------------------------- |
-| Missing, malformed, unknown or revoked token                    | `401 authentication_required` with `WWW-Authenticate: Bearer` |
-| Expired session                                                 | `401 session_expired`                                         |
-| Role too low                                                    | `403 role_forbidden`                                          |
-| Another user's private resource                                 | `404 not_found`                                               |
-| Disallowed Host                                                 | `403 invalid_host` (existing)                                 |
-| Missing request header, disallowed Origin or cross-site request | `403 request_forbidden` (existing)                            |
-| Distributed route without the operator capability               | `401 distributed_operator_required` (existing)                |
-| Repeated authentication failures from one client                | `429 too_many_requests` with `Retry-After`                    |
-| Shared mode without users, TLS, or explicit Hosts and Origins   | Startup refusal                                               |
+| Case                                                                | Response                                                      |
+| ------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Missing, malformed, unknown or revoked token                        | `401 authentication_required` with `WWW-Authenticate: Bearer` |
+| Expired session                                                     | `401 session_expired`                                         |
+| Session issued from a revoked, retired or rotated token             | `401 authentication_required`                                 |
+| Role too low                                                        | `403 role_forbidden`                                          |
+| Another user's private resource                                     | `404 not_found`                                               |
+| Disallowed Host                                                     | `403 invalid_host` (existing)                                 |
+| Missing request header, disallowed Origin or cross-site request     | `403 request_forbidden` (existing)                            |
+| Distributed route without the operator capability                   | `401 distributed_operator_required` (existing)                |
+| Repeated authentication failures from one client                    | `429 too_many_requests` with `Retry-After`                    |
+| Distributed route on the shared listener                            | `404 not_found`                                               |
+| Shared mode without users, TLS, or explicit Hosts and Origins       | Startup refusal                                               |
+| Shared mode with a backend listener outside the permitted upstreams | Startup refusal                                               |
 
-All rejections happen before a request body is consumed or any workload state
-changes.
+Rejections happen in two phases:
+
+1. **Before reading the body:** Host, request header, Origin and Fetch Metadata
+   checks, then authentication, then the route's minimum role.
+2. **After the existing bounded body parse, before admission or any state
+   change:** principal-scoped idempotency replay, which can only return the
+   requester's own record. For a new admission, the visibility of every
+   referenced object follows, such as `dataset_id`, Reuse's `calibration_id`,
+   and an import or job identifier.
+
+Unauthenticated or under-privileged requests never cause a body read. An
+invisible referenced object returns `404 not_found`, the same as an unknown one,
+and leaves no admission, queue entry or receipt behind.
 
 ## Migration
 
@@ -185,16 +257,17 @@ Each step needs its own approved pull request and tests:
 1. Principal resolution and the access table, with local mode unchanged and
    tests proving identical loopback behavior.
 2. Token store, local credential commands and bearer authentication with the
-   rejection cases above.
+   rejection cases above, including the two-phase rejection order.
 3. Ownership checks on every route group, including `404` for invisible
-   resources and Reuse visibility.
-4. Browser sessions, audit log and authentication rate limiting.
-5. An opt-in shared deployment profile with TLS and startup refusal checks.
-   Loopback profiles stay unchanged.
+   resources, Reuse visibility, and principal-scoped benchmark and import
+   replay. Tests cover matching and conflicting retries across two users.
+4. Browser sessions with credential-bound invalidation, audit log and
+   authentication rate limiting.
+5. An opt-in shared deployment profile with TLS, one of the permitted upstreams,
+   proxy-bypass tests and startup refusal checks. Distributed routes stay on
+   loopback. Loopback profiles stay unchanged.
 
 ## Open decisions
 
 - Whether viewers may see other users' shared work or only their own.
 - Session timeout values and audit retention length.
-- Whether shared mode should also be available for the distributed dashboard in
-  the first increment or stay administrator-only on loopback.
