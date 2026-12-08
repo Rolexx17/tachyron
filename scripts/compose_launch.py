@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import subprocess
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
@@ -11,7 +12,7 @@ from hashlib import sha256
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from time import monotonic, sleep
-from typing import Literal
+from typing import Literal, cast
 
 from scripts import deployment_ownership as ownership
 from scripts.compose_preflight import (
@@ -88,7 +89,16 @@ def parse(
     parser.add_argument(
         "action",
         nargs="?",
-        choices=("prepare", "start", "status", "stop", "resume", "restart"),
+        choices=(
+            "prepare",
+            "start",
+            "status",
+            "stop",
+            "resume",
+            "restart",
+            "renew-certificates",
+            "recover-certificates",
+        ),
     )
     parser.add_argument(
         "--mode", choices=("standalone", "batch", "stream"), default="standalone"
@@ -109,11 +119,26 @@ def parse(
     parser.add_argument(
         "--env-file", type=Path, help="Explicit standalone interpolation file."
     )
+    parser.add_argument(
+        "--compromised",
+        action="store_true",
+        help="Forbid rollback of revoked credentials.",
+    )
+    parser.add_argument(
+        "--rollback",
+        action="store_true",
+        help="Recover an uncommitted routine renewal by restoring valid originals.",
+    )
     args, extra = parser.parse_known_args(argv)
     distributed = args.mode != "standalone"
+    renewing = args.action in {"renew-certificates", "recover-certificates"}
     if (
         extra
         or args.action is None
+        or (renewing and not distributed)
+        or (args.compromised and not renewing)
+        or (args.compromised and args.rollback)
+        or (args.rollback and args.action != "recover-certificates")
         or (not distributed and args.config_dir is not None)
         or (distributed and args.config_dir is None and args.action != "status")
         or (distributed and args.env_file is not None)
@@ -130,7 +155,16 @@ def parse(
         args.storage_fourth,
         env_file,
     )
-    return args.action, plan, args.config_dir, args.input
+    action = args.action
+    if args.compromised:
+        action = (
+            "renew-compromised"
+            if action == "renew-certificates"
+            else "recover-compromised"
+        )
+    if args.rollback:
+        action = "rollback-certificates"
+    return action, plan, args.config_dir, args.input
 
 
 @contextmanager
@@ -144,9 +178,19 @@ def startup_lock() -> Generator[None, None, None]:
             "startup-lock",
             "Another launcher operation may be active. Inspect the lock before retrying.",
         ) from None
+    created = lock.lstat()
     try:
         yield
     finally:
+        current = lock.lstat()
+        if (
+            not os.path.samestat(created, current)
+            or created.st_ctime_ns != current.st_ctime_ns
+        ):
+            raise PreflightError(
+                "startup-lock",
+                "The operation lock changed. Preserve it for inspection.",
+            )
         lock.rmdir()
 
 
@@ -351,6 +395,8 @@ def check_running(
 def start(plan: Selection) -> None:
     """Check and start the same invocation, keeping failed resources for inspection."""
     with startup_lock():
+        path = ownership.receipt_path(plan.project)
+        ownership.require_no_renewal(path)
         docker = docker_client()
         settings = interpolation(plan)
         before = fingerprint(plan, settings)
@@ -365,7 +411,6 @@ def start(plan: Selection) -> None:
         if plan.mode == "batch":
             check_batch_dataset_mount(model, plan.env_file)
         args, env = compose_command(plan, settings)
-        path = ownership.receipt_path(plan.project)
         key = ownership.selection_key(docker, plan, args, model, before)
         ownership.reserve(path, key)
         start_stack(docker, args, env)
@@ -475,6 +520,9 @@ class OwnedDeployment:
     args: list[str]
     env: dict[str, str]
 
+    def current_inputs(self) -> tuple[bytes, ...]:
+        return fingerprint(self.plan, self.settings)
+
     def observe(self) -> ownership.Observation:
         current = ownership.observe(
             self.docker, self.plan, self.model, self.args, self.env
@@ -493,23 +541,31 @@ class OwnedDeployment:
         run_lifecycle_step(self.docker, self.args, self.env, operation)
 
 
-def verify_selection(
+def resolve_selection(
     docker: Docker, plan: Selection, receipt: ownership.Ownership
 ) -> OwnedDeployment:
-    """Reconstruct the checked Compose invocation from the retained selection."""
+    """Render the exact requested invocation for ownership verification."""
     settings = interpolation(plan)
     inputs = fingerprint(plan, settings)
     model = render(docker, plan, settings=settings)
     model_services(model, plan)
     args, env = compose_command(plan, settings)
+    return OwnedDeployment(docker, plan, settings, model, inputs, receipt, args, env)
+
+
+def verify_selection(
+    docker: Docker, plan: Selection, receipt: ownership.Ownership
+) -> OwnedDeployment:
+    """Reconstruct and verify the invocation from the retained selection."""
+    owned = resolve_selection(docker, plan, receipt)
     if receipt["selection"] != ownership.selection_key(
-        docker, plan, args, model, inputs
+        docker, plan, owned.args, owned.model, owned.inputs
     ):
         raise PreflightError(
             "deployment-selection",
             "The engine, checkout, Compose selection or private configuration changed. Use the original deployment settings.",
         )
-    return OwnedDeployment(docker, plan, settings, model, inputs, receipt, args, env)
+    return owned
 
 
 def stop_owned(
@@ -610,8 +666,18 @@ def describe_owned(current: ownership.Observation) -> None:
 
 def lifecycle(action: str, plan: Selection) -> None:
     """Dispatch read-only status and owned lifecycle requests."""
+    path = ownership.receipt_path(plan.project)
+    renewing = action in {
+        "renew-certificates",
+        "renew-compromised",
+        "recover-certificates",
+        "rollback-certificates",
+        "recover-compromised",
+    }
+    if not renewing:
+        ownership.require_no_renewal(path)
     docker = docker_client()
-    record = ownership.read_receipt(ownership.receipt_path(plan.project))
+    record = ownership.read_receipt(path)
     if (
         record is None
         or record["resources"] is None
@@ -623,6 +689,21 @@ def lifecycle(action: str, plan: Selection) -> None:
                 "No completed matching launcher ownership receipt. Run status to inspect the project.",
             )
         describe_unverified(docker, plan, record)
+        return
+    if action in {
+        "renew-certificates",
+        "renew-compromised",
+        "recover-certificates",
+        "rollback-certificates",
+        "recover-compromised",
+    }:
+        from scripts.deployment_renewal import renew  # noqa: PLC0415 -- Renewal is distributed-only.
+
+        renewal_action = cast(
+            "Literal['renew-certificates', 'renew-compromised', 'recover-certificates', 'rollback-certificates', 'recover-compromised']",
+            action,
+        )
+        renew(resolve_selection(docker, plan, record), path, renewal_action)
         return
     deployment = verify_selection(docker, plan, record)
     current = deployment.observe()
@@ -640,13 +721,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             from scripts.deployment_config import prepare, verify_bundle  # noqa: PLC0415 -- TLS tooling is distributed-only.
 
             if action == "prepare" and source is not None:
-                prepare(root, plan, source)
+                with startup_lock():
+                    ownership.require_no_renewal(ownership.receipt_path(plan.project))
+                    prepare(root, plan, source)
                 report(
                     "PASS",
                     "prepared",
                     "Private configuration was created for the selected project.",
                 )
                 return 0
+            ownership.require_no_renewal(ownership.receipt_path(plan.project))
             verify_bundle(root, plan)
             report(
                 "PASS",

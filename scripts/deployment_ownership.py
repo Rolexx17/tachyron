@@ -5,10 +5,12 @@ import json
 import os
 import re
 import subprocess
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import sleep
 from typing import Literal, cast
 
 from scripts.compose_preflight import ROOT, Docker, PreflightError, Selection
@@ -90,38 +92,73 @@ def reserve(path: Path, selection: str) -> None:
         ) from None
 
 
-def complete(path: Path, selection: str, resources: str) -> None:
-    """Atomically replace the pending intent after observing the full project."""
+def retry_sharing(operation: Callable[[], object]) -> None:
+    """Retry briefly when Windows temporarily locks a verified local path."""
+    for delay in (0.05, 0.1, 0.2, 0.4, 0.8, 0.0):
+        try:
+            operation()
+        except PermissionError as error:
+            if not delay or getattr(error, "winerror", None) not in {5, 32, 33}:
+                raise
+            sleep(delay)
+        else:
+            return
+
+
+def write_record(
+    path: Path, payload: Mapping[str, object], *, exclusive: bool = False
+) -> None:
+    """Publish a flushed private record without exposing a partial JSON document."""
     temporary = None
     try:
         with NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=path.parent, delete=False
         ) as stream:
             temporary = Path(stream.name)
-            json.dump({"selection": selection, "resources": resources}, stream)
+            json.dump(dict(payload), stream)
             stream.flush()
             os.fsync(stream.fileno())
-        temporary.replace(path)
+
+        # Callers serialize publication with the launcher lock. Moving the file
+        # avoids leaving a second link if the writer dies just after publication.
+        def publish() -> None:
+            if exclusive:
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise FileExistsError
+            source.replace(path)
+
+        source = temporary
+        retry_sharing(publish)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 
 
-def private_inputs(plan: Selection) -> list[str]:
-    """Identify provisioned credentials and stable private workload inputs."""
-    if plan.env_file is None or plan.mode == "standalone":
-        return []
-    files = [
-        "deployment.json",
-        "observer.json",
-        "operator.token",
-        "tls/coordinator/allow.json",
-    ]
-    files.extend(
-        f"tls/{role}/{name}"
+def complete(path: Path, selection: str, resources: str) -> None:
+    """Atomically replace the pending intent after observing the full project."""
+    write_record(path, {"selection": selection, "resources": resources})
+
+
+TLS_INPUTS = (
+    "coordinator/allow.json",
+    *(
+        f"{role}/{name}"
         for role in ("coordinator", "worker1", "worker2")
         for name in ("ca.pem", "cert.pem", "key.pem")
-    )
+    ),
+)
+
+
+def private_input_paths(plan: Selection) -> list[str]:
+    """Identify provisioned credentials in the original receipt hash order."""
+    if plan.env_file is None or plan.mode == "standalone":
+        return []
+    files = ["deployment.json", "observer.json", "operator.token"]
+    files.extend(f"tls/{name}" for name in TLS_INPUTS)
     if plan.mode == "stream":
         files.extend(
             (
@@ -132,18 +169,26 @@ def private_inputs(plan: Selection) -> list[str]:
                 "producer/input",
             )
         )
+    return files
+
+
+def selection_bytes(plan: Selection, names: list[str]) -> dict[str, str]:
+    """Read the same bounded private inputs as the original selection check."""
+    if plan.env_file is None:
+        return {}
     bundle = plan.env_file.parent
-    return [sha256(file_bytes(bundle / name, 2**20)).hexdigest() for name in files]
+    return {
+        name: sha256(file_bytes(bundle / name, 2**20)).hexdigest() for name in names
+    }
 
 
-def selection_key(
+def selection_context(
     docker: Docker,
-    plan: Selection,
     args: list[str],
     model: Model,
     inputs: tuple[bytes, ...],
-) -> str:
-    """Bind ownership to the local engine, invocation, rendered model and input bytes."""
+) -> list[object]:
+    """Read the engine and fixed Compose components of a selection fingerprint."""
     try:
         engine = docker.call("info", "--format", "{{.ID}}")
     except (OSError, subprocess.TimeoutExpired):
@@ -163,15 +208,36 @@ def selection_key(
     stock_inputs = {
         name: sha256(file_bytes(ROOT / name, 2**20)).hexdigest() for name in stock_binds
     }
-    return digest(
-        [
-            engine,
-            args,
-            model,
-            [item.hex() for item in inputs],
-            stock_inputs,
-            private_inputs(plan),
-        ]
+    return [engine, args, model, [item.hex() for item in inputs], stock_inputs]
+
+
+def selection_key(
+    docker: Docker,
+    plan: Selection,
+    args: list[str],
+    model: Model,
+    inputs: tuple[bytes, ...],
+) -> str:
+    """Bind ownership to the engine, exact invocation and original input order."""
+    context = selection_context(docker, args, model, inputs)
+    private = selection_bytes(plan, private_input_paths(plan))
+    return digest([*context, list(private.values())])
+
+
+def renewal_path(receipt: Path) -> Path:
+    """Locate a project's TLS transition record alongside its ownership receipt."""
+    return receipt.with_suffix(".renewal.json")
+
+
+def require_no_renewal(receipt: Path) -> None:
+    """Treat even unreadable and dangling transition records as pending."""
+    try:
+        renewal_path(receipt).lstat()
+    except FileNotFoundError:
+        return
+    raise PreflightError(
+        "renewal-pending",
+        "Certificate renewal is pending. Use recover-certificates before other operations.",
     )
 
 

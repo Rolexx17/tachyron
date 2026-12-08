@@ -73,6 +73,19 @@ def private_subdirectory(path: Path) -> None:
 
 def grant_container_reads(root: Path, mode: str, topology: bool) -> None:
     """Grant only the Compose service UID access to generated Linux bind sources."""
+    files = [root / "observer.json", root / "operator.token", root / "tls"]
+    if mode == "stream":
+        files.extend(
+            root / name
+            for name in ("consumer.password", "operator.password", "producer")
+        )
+    if topology:
+        files.append(root / "topology")
+    grant_service_reads(files)
+
+
+def grant_service_reads(files: list[Path], *, recursive: bool = True) -> None:
+    """Give UID 10001 read access to the specified private bind sources."""
     if (
         platform.system() != "Linux"
         or getattr(os, "getuid", lambda: None)() == CONTAINER_UID
@@ -83,16 +96,13 @@ def grant_container_reads(root: Path, mode: str, topology: bool) -> None:
         raise ConfigError(
             "Install setfacl to grant the Compose service UID access on Linux."
         )
-    files = [root / "observer.json", root / "operator.token", root / "tls"]
-    if mode == "stream":
-        files.extend(
-            root / name
-            for name in ("consumer.password", "operator.password", "producer")
-        )
-    if topology:
-        files.append(root / "topology")
+    flags = ["-R"] if recursive else []
     permission_command(
-        Path(setfacl).absolute(), "-R", "-m", f"u:{CONTAINER_UID}:rX", *map(str, files)
+        Path(setfacl).absolute(),
+        *flags,
+        "-m",
+        f"u:{CONTAINER_UID}:rX",
+        *map(str, files),
     )
 
 
@@ -170,31 +180,41 @@ def verify_key_identities(folders: tuple[Path, ...]) -> None:
         ) from None
 
 
-def prepare_tls(root: Path, mode: str) -> None:
-    """Write one leaf/key per service and discard the CA signing key after issuance."""
+def tls_payloads(mode: str) -> dict[str, bytes]:
+    """Issue one generation without retaining the CA signing key."""
     ca_key = ec.generate_private_key(ec.SECP256R1())
     ca = certificate("Tachyron local deployment CA", ca_key)
     pem = serialization.Encoding.PEM
     pins: dict[str, str] = {}
-    private_subdirectory(root)
+    payloads: dict[str, bytes] = {}
     for role in ("coordinator", *WORKERS):
-        folder = root / role
-        private_subdirectory(folder)
         key = ec.generate_private_key(ec.SECP256R1())
         server = role == "coordinator"
         name = "consumer" if server and mode == "stream" else role
         leaf = certificate(name, key, (ca, ca_key), server=server)
-        write_private(folder / "ca.pem", ca.public_bytes(pem))
-        write_private(folder / "cert.pem", leaf.public_bytes(pem))
-        write_private(
-            folder / "key.pem",
-            key.private_bytes(
-                pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
-            ),
+        payloads[f"{role}/ca.pem"] = ca.public_bytes(pem)
+        payloads[f"{role}/cert.pem"] = leaf.public_bytes(pem)
+        payloads[f"{role}/key.pem"] = key.private_bytes(
+            pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
         )
         if not server:
             pins[role] = leaf.fingerprint(hashes.SHA256()).hex()
-    write_private(root / "coordinator" / "allow.json", json.dumps(pins).encode())
+    payloads["coordinator/allow.json"] = json.dumps(pins).encode()
+    return payloads
+
+
+def write_tls(root: Path, payloads: dict[str, bytes]) -> None:
+    """Create the managed per-service bind directories and credential files."""
+    private_subdirectory(root)
+    for role in ("coordinator", *WORKERS):
+        private_subdirectory(root / role)
+    for relative, payload in payloads.items():
+        write_private(root / relative, payload)
+
+
+def prepare_tls(root: Path, mode: str) -> None:
+    """Provision TLS for a fresh deployment."""
+    write_tls(root, tls_payloads(mode))
     verify_key_identities(tuple(root / role for role in ("coordinator", *WORKERS)))
 
 

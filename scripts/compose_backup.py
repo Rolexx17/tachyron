@@ -315,7 +315,9 @@ def transfer(
 
 def backup(plan: Selection, path: Path) -> None:
     with startup_lock():
-        receipt = ownership.read_receipt(ownership.receipt_path(plan.project))
+        path_receipt = ownership.receipt_path(plan.project)
+        ownership.require_no_renewal(path_receipt)
+        receipt = ownership.read_receipt(path_receipt)
         if (
             receipt is None
             or receipt["resources"] is None
@@ -422,6 +424,7 @@ def check_destination(selected: Project, manifest: archive.Manifest) -> dict[str
 
 def restore(plan: Selection, manifest: archive.Manifest, stream: BinaryIO) -> None:
     with startup_lock():
+        ownership.require_no_renewal(ownership.receipt_path(plan.project))
         selected = project(docker_client(), plan)
         images = check_destination(selected, manifest)
         key = selected.selection()

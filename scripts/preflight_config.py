@@ -24,6 +24,10 @@ class ConfigError(ValueError):
     """A fixed, public diagnostic for a private input."""
 
 
+class ExpiredTLSError(ConfigError):
+    """TLS chain verification rejected an expired certificate."""
+
+
 def local_path(value: str) -> Path:
     """Require an absolute host path without Windows UNC or device syntax."""
     path = Path(value)
@@ -171,8 +175,15 @@ def check_tls(services: Model, role: str) -> None:
             verify_peer(server, client, role)
             leaves.add(pin)
             key_files.add(key_file)
-    except (OSError, ValueError, TypeError, KeyError):
-        raise ConfigError(
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        # OpenSSL X509_V_ERR_CERT_HAS_EXPIRED, independent of diagnostic text.
+        failure = (
+            ExpiredTLSError
+            if isinstance(error, ssl.SSLCertVerificationError)
+            and error.verify_code == 10
+            else ConfigError
+        )
+        raise failure(
             "Check TLS files, key pairs, trusted chains, target SAN and distinct worker pins."
         ) from None
 

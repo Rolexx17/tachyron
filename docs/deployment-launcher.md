@@ -202,6 +202,73 @@ coordinated replacement of the service certificates, matching keys and worker
 pins, followed by authenticated verification and a reviewed ownership
 transition.
 
+## Renew managed batch and stream TLS
+
+Stop the owned project with its original selection. Pause the stream consumer
+and reconcile retained receipts before stopping if you have outstanding work.
+Run the launcher with the same mode, project, config directory and overlay
+flags, changing only the action:
+
+```text
+uv run --locked --project apps/server --extra dev python -m scripts.compose_launch renew-certificates @selection
+```
+
+The command works on a stopped project with the two managed worker pins. It
+checks the original ownership receipt, resource attachments and actual read-only
+container binds. A new CA, three leaf/key pairs and matching pins are issued
+together. The CA signing key stays in memory. The original certificate files
+must match the receipt even if they have expired. The command retains the
+project, workload and volumes and leaves the services stopped. Use the usual
+`resume` and explicitly admit or resume any workload. Check the worker sessions
+and retained results separately from the launcher HTTP health checks.
+
+On Linux, install the `acl` tools (`getfacl` and, for a separate container UID,
+`setfacl`). The transaction directory is owner-only on the same filesystem
+as the TLS tree. Recognized TLS bind sources grant only the existing service UID
+access. Sources mounted in the containers retain their original paths. On
+Windows, the launcher verifies the owner-only ACL on the files and directories
+used by renewal. Unrecognized or redirected paths and foreign attachments block
+the transition. Diagnostics identify the failure category without emitting
+credential bytes or raw Docker errors.
+
+For suspected TLS credential compromise, use `renew-certificates --compromised`.
+This records that the old credentials cannot be restored. After an interruption,
+`status` reports a pending renewal and other launcher mutations refuse it.
+Run `recover-certificates` with the original selection to finish the operation.
+For an uncommitted routine renewal, `recover-certificates --rollback` restores
+the original tree only if its complete TLS generation still validates.
+`recover-certificates --compromised` is an explicit fix-forward choice if
+compromise is discovered during a pending routine renewal. It also allows
+fix-forward after an interrupted rollback whose original certificates have
+since expired. Recovery completes missing Linux service ACLs only on a staged
+generation that matches the journal and has no unexpected grants. If the
+uncommitted replacement expires, `recover-certificates` issues a fresh generation
+under the same intent and retains the original receipt until the new commit.
+
+The new receipt is the commit point. Recovery after that point verifies the
+exact committed generation and finalizes the journal while leaving the project
+stopped. If those certificates have expired, run `renew-certificates` again
+before `resume`. Resume continues to check certificate validity, and recovery
+never restores a superseded CA after commit.
+
+A hard kill may leave the empty `operation.lock` directory in the private
+ownership directory. Confirm that all launcher and backup processes using
+that directory have exited and prevent another invocation during inspection.
+Only then may the owner remove the verified, direct, empty lock directory
+with a nonrecursive directory removal. Keep an unknown, redirected or
+nonempty lock for inspection. The launcher never breaks an abandoned lock
+automatically. Keep the receipt, pending record and private generations when
+the state cannot be verified.
+
+Use the same checkout and launcher version until recovery finishes. An older
+launcher does not recognize a pending renewal, and raw Compose does not take
+the ownership lock. Once the journal is finalized the receipt format is still
+the same, but a downgrade must satisfy the normal checkout, Compose and input
+fingerprint checks. Never rewrite a receipt to force acceptance. The recovery
+protocol addresses **process interruption** on a supported local filesystem.
+Physical power loss, filesystem corruption, and storage loss have separate,
+unqualified durability boundaries.
+
 ## Back up and restore standalone data
 
 Use the launcher to stop the managed source deployment before creating its

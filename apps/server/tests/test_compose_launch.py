@@ -297,6 +297,7 @@ def batch_mount_model(source: Path) -> preflight.Model:
 def test_batch_prepare_refuses_bundle_inside_dataset(
     tmp_path: Path,
     local_permissions: None,
+    simulated_receipt: None,
     capsys: pytest.CaptureFixture[str],
     alias: bool,
 ) -> None:
